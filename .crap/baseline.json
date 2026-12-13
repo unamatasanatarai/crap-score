@@ -3,7 +3,7 @@
   "source_roots": [
     "src/crap_score/"
   ],
-  "generated_at": "2026-12-13T11:37:44.345152+00:00",
+  "generated_at": "2026-12-13T12:15:14.744203+00:00",
   "threshold": 4.0,
   "inputs": "Statement and branch coverage from <code>coverage json</code> (coverage.py); cyclomatic complexity from each function's <code>ast</code>, nested functions scored separately.",
   "summary": {

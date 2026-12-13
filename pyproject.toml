@@ -1,6 +1,6 @@
 [project]
 name = "crap-score"
-version = "0.1.1"
+dynamic = ["version"]  # read from src/crap_score/__init__.py, see [tool.hatch.version]
 description = "CRAP (Change Risk Anti-Patterns) scores for Swift (llvm-cov) and Python (coverage.py) code, gated against a baseline"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,6 +12,9 @@ crap = "crap_score.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/crap_score/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/crap_score"]

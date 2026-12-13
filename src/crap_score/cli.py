@@ -203,7 +203,8 @@ def ensure_gitignore(directory: str, baseline: str) -> None:
         f.write("\n".join(lines) + "\n")
 
 
-def write_outputs(data: dict, json_path: str, html_path: str, baseline: str) -> None:
+def write_outputs(data: dict, json_path: str, html_path: str, baseline: str) -> tuple:
+    """Writes the JSON and HTML report and returns their paths (announced with `print_saved`)."""
     for path in (json_path, html_path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         ensure_gitignore(os.path.dirname(path), baseline)
@@ -211,8 +212,24 @@ def write_outputs(data: dict, json_path: str, html_path: str, baseline: str) -> 
         json.dump(data, f, indent=2)
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(generate_html_report(data))
+    return json_path, html_path
+
+
+def print_saved(paths: tuple) -> None:
+    """Printed last, after the summary, so the paths are what is left on screen."""
+    json_path, html_path = paths
     print(f"Saved CRAP JSON: {json_path}")
     print(f"Saved CRAP HTML: {html_path}")
+
+
+def load_comparison(command: str, data: dict, base_json: str):
+    """The baseline comparison for `check`; None for `report`."""
+    if command != "check":
+        return None
+    if not os.path.exists(base_json):
+        raise UsageError(f"baseline not found at {base_json}; create it with `crap baseline`")
+    with open(base_json, "r", encoding="utf-8") as f:
+        return compare_with_baseline(data, json.load(f))
 
 
 def run(args) -> int:
@@ -231,25 +248,22 @@ def run(args) -> int:
 
     if args.command == "baseline":
         base_json = settings["baseline"]
-        write_outputs(data, base_json, os.path.splitext(base_json)[0] + ".html", base_json)
+        saved = write_outputs(data, base_json, os.path.splitext(base_json)[0] + ".html", base_json)
         if not args.silent:
             print_terminal_summary(data)
+        print_saved(saved)
         return 0
 
     report_dir = settings["report_dir"]
-    write_outputs(data, os.path.join(report_dir, "report.json"), os.path.join(report_dir, "report.html"),
-                  settings["baseline"])
-
-    comparison = None
-    if args.command == "check":
-        base_json = settings["baseline"]
-        if not os.path.exists(base_json):
-            raise UsageError(f"baseline not found at {base_json}; create it with `crap baseline`")
-        with open(base_json, "r", encoding="utf-8") as f:
-            comparison = compare_with_baseline(data, json.load(f))
-
-    if not args.silent:
-        print_terminal_summary(data, comparison)
+    # The report is written even when `check` then finds no baseline; it is announced either way.
+    saved = write_outputs(data, os.path.join(report_dir, "report.json"), os.path.join(report_dir, "report.html"),
+                          settings["baseline"])
+    try:
+        comparison = load_comparison(args.command, data, settings["baseline"])
+        if not args.silent:
+            print_terminal_summary(data, comparison)
+    finally:
+        print_saved(saved)
 
     if comparison is not None and (
         not comparison["usable"] or comparison["new"] or comparison["worse"]
@@ -261,7 +275,9 @@ def run(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="crap",
-        description="CRAP scores for Swift (llvm-cov) or Python (coverage.py) code, gated against a baseline.",
+        description="CRAP scores for Swift (llvm-cov) or Python (coverage.py) code,\ngated against a baseline.",
+        epilog="Each command has its own options; to see them:\n  crap COMMAND --help    e.g. crap check --help",
+        formatter_class=argparse.RawDescriptionHelpFormatter,  # keeps the line breaks above
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 

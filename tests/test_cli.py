@@ -196,6 +196,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("CRAP SCORE RISK ANALYSIS", out)
         self.assertNotIn("BASELINE:", out)
+        self.assertEqual(out.splitlines()[-1], "Saved CRAP HTML: " + os.path.join(self.root, ".crap", "baseline.html"))
+
+    def test_help_points_to_command_help(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["--help"])
+        self.assertIn("crap check --help", out.getvalue())
+
+    def test_saved_paths_are_printed_last(self):
+        self.crap("baseline", "-C", self.root, "--silent")
+        for command in ("check", "report"):
+            code, out, _ = self.crap(command, "-C", self.root)
+            self.assertEqual(code, 0)
+            lines = out.splitlines()
+            self.assertTrue(lines[-2].startswith("Saved CRAP JSON: "), out)
+            self.assertTrue(lines[-1].startswith("Saved CRAP HTML: "), out)
+            self.assertLess(out.index("CRAP SCORE RISK ANALYSIS"), out.index("Saved CRAP JSON"))
+
+    def test_report_is_announced_even_without_a_baseline(self):
+        code, out, err = self.crap("check", "-C", self.root, "--silent")
+        self.assertEqual(code, 2)
+        self.assertIn("Saved CRAP JSON: ", out)
+        self.assertIn("baseline not found", err)
 
 
 if __name__ == "__main__":
