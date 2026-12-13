@@ -21,6 +21,7 @@ import argparse
 import bisect
 import datetime
 import html
+import itertools
 import json
 import os
 import re
@@ -46,6 +47,8 @@ KEYWORDS = {
 OPERATOR_CHARS = set("/=-+!*%<>&|^~?.")
 DIRECTIVES = {"#if", "#elseif", "#else", "#endif", "#sourceLocation", "#warning", "#error"}
 _PAREN_DEPTH = {"(": 1, ")": -1}
+_COMMENT_NESTING = {"/*": 1, "*/": -1}
+_HASHES = re.compile("#*")
 
 
 class Token:
@@ -176,24 +179,23 @@ class _Lexer:
         self.space = True
 
     def skip_block_comment(self):
+        """Skips a comment starting at the cursor, nested comments included."""
         nest = 0
         while self.i < self.n:
-            if self.startswith("/*"):
-                nest += 1
-                self.advance(2)
-            elif self.startswith("*/"):
-                nest -= 1
-                self.advance(2)
-                if nest == 0:
-                    break
-            else:
-                self.advance()
+            step = _COMMENT_NESTING.get(self.s[self.i:self.i + 2], 0)
+            nest += step
+            self.advance(2 if step else 1)
+            if nest == 0:
+                break
         self.space = True
+
+    def _skip_ident_chars(self):
+        while self.i < self.n and _is_ident_char(self.peek()):
+            self.advance()
 
     def lex_ident(self):
         line, col, start = self.line, self.col, self.i
-        while self.i < self.n and _is_ident_char(self.peek()):
-            self.advance()
+        self._skip_ident_chars()
         word = self.s[start:self.i]
         self.emit("kw" if word in KEYWORDS else "id", word, line, col)
 
@@ -207,60 +209,65 @@ class _Lexer:
 
     def lex_number(self):
         line, col, start = self.line, self.col, self.i
-        hexadecimal = self.s.startswith(("0x", "0X"), start)
-        exponent = "pP" if hexadecimal else "eE"
-        while self.i < self.n:
-            c = self.peek()
-            if _is_ident_char(c):
-                self.advance()
-            elif c == "." and self.peek(1).isdigit():
-                self.advance()
-            elif c in "+-" and self.s[self.i - 1] in exponent:
-                self.advance()
-            else:
-                break
+        exponent = "pP" if self.s.startswith(("0x", "0X"), start) else "eE"
+        while self.i < self.n and self._number_continues(exponent):
+            self.advance()
         self.emit("lit", self.s[start:self.i], line, col)
+
+    def _number_continues(self, exponent):
+        """`1_000`, `0xFF`, the `.` of `1.5`, the sign of `1e-3` or `0x1p+4`."""
+        c = self.peek()
+        return _is_ident_char(c) or self._fraction_dot(c) or self._exponent_sign(c, exponent)
+
+    def _fraction_dot(self, c):
+        return c == "." and self.peek(1).isdigit()
+
+    def _exponent_sign(self, c, exponent):
+        return c in "+-" and self.s[self.i - 1] in exponent
 
     def lex_operator(self):
         line, col, start = self.line, self.col, self.i
         dot_operator = self.peek() == "."
-        while self.i < self.n:
-            c = self.peek()
-            if c not in OPERATOR_CHARS or self.startswith("//") or self.startswith("/*"):
-                break
-            if c == "." and not dot_operator:
-                break
+        while self.i < self.n and self._operator_continues(dot_operator):
             self.advance()
         self.emit("op", self.s[start:self.i], line, col)
+
+    def _operator_continues(self, dot_operator):
+        """Operator characters up to a comment; a `.` only in an operator that starts with one."""
+        c = self.peek()
+        if c not in OPERATOR_CHARS or self.startswith(("//", "/*")):
+            return False
+        return dot_operator or c != "."
 
     def lex_pound(self):
         line, col, start = self.line, self.col, self.i
         self.advance()
-        while self.i < self.n and _is_ident_char(self.peek()):
-            self.advance()
+        self._skip_ident_chars()
         word = self.s[start:self.i]
         if word in DIRECTIVES:
-            # A compile-time condition is not a runtime branch: drop the rest of the line.
-            while self.i < self.n and self.peek() != "\n":
-                if self.startswith("//"):
-                    break
-                if self.startswith("/*"):
-                    self.skip_block_comment()
-                    continue
-                self.advance()
-            self.space = True
+            self.skip_directive()
         else:
             self.emit("id", word, line, col)
+
+    def skip_directive(self):
+        """A compile-time condition is not a runtime branch: drop the rest of the line."""
+        while not self._at_line_end():
+            if self.startswith("/*"):
+                self.skip_block_comment()
+            else:
+                self.advance()
+        self.space = True
+
+    def _at_line_end(self):
+        """At the end of the text, a line break, or a line comment."""
+        return self.i >= self.n or self.peek() == "\n" or self.startswith("//")
 
     # -- strings ------------------------------------------------------------------------------------
     def _string_start(self, j):
         """Returns (hashes, quote) when a string literal starts at j, else None."""
-        h = 0
-        while j + h < self.n and self.s[j + h] == "#":
-            h += 1
-        if j + h < self.n and self.s[j + h] == '"':
-            quote = '"""' if self.s.startswith('"""', j + h) else '"'
-            return h, quote
+        q = _HASHES.match(self.s, j).end()
+        if self.s.startswith('"', q):
+            return q - j, '"""' if self.s.startswith('"""', q) else '"'
         return None
 
     def lex_string(self):
@@ -270,23 +277,30 @@ class _Lexer:
         closer = quote + "#" * hashes
         escape = "\\" + "#" * hashes
         self.emit("lit", "<string>", line, col)
-        while self.i < self.n:
-            if self.startswith(closer):
-                self.advance(len(closer))
-                break
-            if self.startswith(escape):
-                self.advance(len(escape))
-                if self.peek() == "(":
-                    self.advance()
-                    self.space = True
-                    self.lex_code(interpolation=True)
-                else:
-                    self.advance()  # escaped character
-                continue
-            if quote == '"' and self.peek() == "\n":
-                break  # unterminated single-line string
-            self.advance()
+        while self.i < self.n and not self._string_ends(closer, quote):
+            self._string_char(escape)
         self.space = False
+
+    def _string_ends(self, closer, quote):
+        """At the closing delimiter (consumed), or at the line break of an unterminated
+        single-line string (left in place)."""
+        if self.startswith(closer):
+            self.advance(len(closer))
+            return True
+        return quote == '"' and self.peek() == "\n"
+
+    def _string_char(self, escape):
+        """One character of literal text, an escaped character, or an interpolation `\\(...)`."""
+        if not self.startswith(escape):
+            self.advance()
+            return
+        self.advance(len(escape))
+        if self.peek() == "(":
+            self.advance()
+            self.space = True
+            self.lex_code(interpolation=True)
+        else:
+            self.advance()  # escaped character
 
 
 def lex_swift(text):
@@ -373,25 +387,21 @@ def _is_argument_label(tokens, i):
 
 
 def _extra_conditions(tokens, i):
-    """Counts the top-level commas of the condition list that starts at i (up to its `{`)."""
+    """Counts the top-level commas of the condition list that starts at i (up to its `{`, or the
+    `else` of a guard)."""
     depth = 0
     extra = 0
-    n = len(tokens)
-    while i < n:
-        t = tokens[i]
-        if t.kind == "punct":
-            if t.text in "([":
-                depth += 1
-            elif t.text in ")]":
-                depth -= 1
-            elif t.text == "{" and depth == 0:
+    for t in itertools.islice(tokens, i, None):
+        if depth == 0:
+            if (t.kind, t.text) in _CONDITION_ENDS:
                 break
-            elif t.text == "," and depth == 0:
-                extra += 1
-        elif t.kind == "kw" and t.text == "else" and depth == 0:
-            break  # guard ... else
-        i += 1
+            extra += (t.kind, t.text) == ("punct", ",")
+        depth += _NESTING.get((t.kind, t.text), 0)
     return extra
+
+
+_CONDITION_ENDS = {("punct", "{"), ("kw", "else")}
+_NESTING = {("punct", "("): 1, ("punct", "["): 1, ("punct", ")"): -1, ("punct", "]"): -1}
 
 
 def calculate_cyclomatic_complexity(source_code: str) -> int:
@@ -410,9 +420,17 @@ def calculate_crap(complexity: int, coverage_fraction: float) -> float:
 # ---------------------------------------------------------------------------------------------------
 
 def demangle_symbols(symbols: list) -> list:
-    """Batch-demangles Swift symbols with `xcrun swift-demangle`."""
+    """Batch-demangles Swift symbols with `xcrun swift-demangle`; returns them unchanged when that fails."""
     if not symbols:
         return []
+    results = _run_demangler(symbols)
+    if len(results) != len(symbols):
+        return symbols
+    return [_FILE_PREFIX.sub("", item, count=1).strip() for item in results]
+
+
+def _run_demangler(symbols):
+    """Demangled lines, or none when the tool is missing or fails."""
     try:
         proc = subprocess.run(
             ["xcrun", "swift-demangle", "--simplified", "--compact"],
@@ -421,12 +439,9 @@ def demangle_symbols(symbols: list) -> list:
             text=True,
             check=True,
         )
-        results = proc.stdout.splitlines()
-        if len(results) == len(symbols):
-            return [_FILE_PREFIX.sub("", item, count=1).strip() for item in results]
     except Exception:
-        pass
-    return symbols
+        return []
+    return proc.stdout.splitlines()
 
 
 class _SourceFile:
@@ -640,35 +655,44 @@ def build_report(records, root, roots, threshold, project_name, skipped_implicit
     `inputs` is the HTML note that says where coverage and complexity came from."""
     records.sort(key=lambda r: (-r["crap"], -r["complexity"], r["file"], r["line"]))
     _assign_keys(records)
-
-    total_funcs = len(records)
-    crap_funcs = sum(1 for r in records if r["is_crap"])
-
-    def avg(field, digits):
-        return round(sum(r[field] for r in records) / total_funcs, digits) if total_funcs else 0.0
-
-    summary = {
-        "total_functions": total_funcs,
-        "crap_functions": crap_funcs,
-        "crap_percentage": round(crap_funcs / total_funcs * 100, 2) if total_funcs else 0.0,
-        "pass_functions": total_funcs - crap_funcs,
-        "zero_coverage_functions": sum(1 for r in records if r["covered_regions"] == 0),
-        "average_crap": avg("crap", 2),
-        "max_crap": max((r["crap"] for r in records), default=0.0),
-        "average_complexity": avg("complexity", 2),
-        "average_coverage": avg("coverage", 1),
-        "skipped_implicit_closures": skipped_implicit,
-    }
-
     return {
         "project": project_name or os.path.basename(root.rstrip("/")),
         "source_roots": list(roots),
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "threshold": threshold,
         "inputs": inputs,
-        "summary": summary,
+        "summary": _summary(records, skipped_implicit),
         "functions": records,
     }
+
+
+def _summary(records, skipped_implicit):
+    total = len(records)
+    crap = _count(records, lambda r: r["is_crap"])
+    return {
+        "total_functions": total,
+        "crap_functions": crap,
+        "crap_percentage": _percent(crap, total),
+        "pass_functions": total - crap,
+        "zero_coverage_functions": _count(records, lambda r: r["covered_regions"] == 0),
+        "average_crap": _average(records, "crap", 2),
+        "max_crap": max((r["crap"] for r in records), default=0.0),
+        "average_complexity": _average(records, "complexity", 2),
+        "average_coverage": _average(records, "coverage", 1),
+        "skipped_implicit_closures": skipped_implicit,
+    }
+
+
+def _count(records, predicate):
+    return sum(1 for r in records if predicate(r))
+
+
+def _percent(part, whole):
+    return round(part / whole * 100, 2) if whole else 0.0
+
+
+def _average(records, field, digits):
+    return round(sum(r[field] for r in records) / len(records), digits) if records else 0.0
 
 
 def normalize_roots(source_roots) -> tuple:
@@ -710,24 +734,34 @@ def _assign_keys(records):
 
 def compare_with_baseline(data: dict, baseline: dict) -> dict:
     """Failing functions that are new, or that score worse than in the baseline."""
-    before = {}
-    for r in baseline.get("functions", []):
-        if "key" in r:
-            before[r["key"]] = r
-    new, worse = [], []
-    for r in data["functions"]:
-        if not r["is_crap"]:
-            continue
-        old = before.get(r["key"])
-        if old is None:
-            new.append(r)
-        elif r["crap"] > old["crap"] + 0.005:
-            worse.append({**r, "baseline_crap": old["crap"]})
-    fixed = sum(
-        1 for r in data["functions"]
-        if not r["is_crap"] and before.get(r["key"], {}).get("is_crap")
-    )
-    return {"new": new, "worse": worse, "fixed": fixed, "usable": bool(before)}
+    before = _keyed(baseline.get("functions", []))
+    rows = data["functions"]
+    return {
+        "new": _new_failing(rows, before),
+        "worse": [{**r, "baseline_crap": before[r["key"]]["crap"]} for r in rows if _is_worse(r, before)],
+        "fixed": _fixed_count(rows, before),
+        "usable": bool(before),
+    }
+
+
+def _keyed(rows):
+    """Rows by key; rows from a baseline written before keys existed are left out."""
+    return {r["key"]: r for r in rows if "key" in r}
+
+
+def _new_failing(rows, before):
+    return [r for r in rows if r["is_crap"] and r["key"] not in before]
+
+
+def _is_worse(r, before):
+    """Failing, and scoring more than in the baseline (beyond rounding)."""
+    old = before.get(r["key"])
+    return r["is_crap"] and old is not None and r["crap"] > old["crap"] + 0.005
+
+
+def _fixed_count(rows, before):
+    """Functions that failed in the baseline and pass now."""
+    return sum(1 for r in rows if not r["is_crap"] and before.get(r["key"], {}).get("is_crap"))
 
 
 
@@ -736,16 +770,17 @@ def _risk_hotspots(functions: list, limit: int = 8) -> list:
     """Groups over-limit functions by file, worst files first."""
     by_file = {}
     for fn in functions:
-        entry = by_file.setdefault(
-            fn["file"], {"file": fn["file"], "crap": 0, "total": 0, "worst": 0.0}
-        )
-        entry["total"] += 1
-        entry["worst"] = max(entry["worst"], fn["crap"])
-        if fn["is_crap"]:
-            entry["crap"] += 1
+        entry = by_file.setdefault(fn["file"], {"file": fn["file"], "crap": 0, "total": 0, "worst": 0.0})
+        _tally(entry, fn)
     ranked = [e for e in by_file.values() if e["crap"] > 0]
     ranked.sort(key=lambda e: (e["crap"], e["worst"]), reverse=True)
     return ranked[:limit]
+
+
+def _tally(entry, fn):
+    entry["total"] += 1
+    entry["worst"] = max(entry["worst"], fn["crap"])
+    entry["crap"] += int(fn["is_crap"])
 
 
 def _format_generated_at(stamp: str) -> str:
@@ -773,7 +808,7 @@ def _hotspots_html(hotspots: list, roots=()) -> str:
             f'<li><button type="button" class="hs" data-file="{html.escape(path)}" '
             f'title="Show functions in {html.escape(path)}">'
             f'<span class="hs-name">{html.escape(name)}</span>'
-            f'<span class="hs-dir">{html.escape(display_path(directory + "/", roots).rstrip("/") or "/")}</span>'
+            f'<span class="hs-dir">{html.escape(_dir_label(directory, roots))}</span>'
             f'<span class="hs-bar"><span style="width:{width}%"></span></span>'
             f'<span class="hs-n">{spot["crap"]}<span class="hs-of">/{spot["total"]}</span></span>'
             f"</button></li>"
@@ -783,53 +818,72 @@ def _hotspots_html(hotspots: list, roots=()) -> str:
 
 def generate_html_report(data: dict) -> str:
     """Generates a self-contained, offline HTML report with live filtering, sorting, and stats."""
-    summary = data["summary"]
-    threshold = data["threshold"]
-    functions = data["functions"]
-    total = summary["total_functions"] or 1
-
     roots = tuple(data.get("source_roots") or ())
-    project = data.get("project") or "Project"
-    directories = sorted({os.path.dirname(fn["file"]) for fn in functions})
-    dir_options = "\n".join(
-        f'<option value="{html.escape(d)}/">'
-        f'{html.escape(display_path(d + "/", roots).rstrip("/") or "/")}</option>'
-        for d in directories
-    )
+    # Replaced in this order: some values contain later tokens (see _lead_fields), and the
+    # function data, which is user text, comes last so nothing in it is ever replaced.
+    replacements = {**_lead_fields(data, roots), **_summary_fields(data["summary"]), **_context_fields(data, roots)}
+    page = HTML_TEMPLATE
+    for token, value in replacements.items():
+        page = page.replace(token, value)
+    return page
 
-    def share(count: int) -> str:
-        return f"{count / total * 100:.4g}"
 
-    replacements = {
+def _lead_fields(data, roots):
+    return {
         # First: the hotspot list itself contains %%T%%.
-        "%%HOTSPOTS%%": _hotspots_html(_risk_hotspots(functions), roots),
+        "%%HOTSPOTS%%": _hotspots_html(_risk_hotspots(data["functions"]), roots),
         # Before %%SKIPPED%%: the Swift note contains it.
         "%%INPUTS%%": data.get("inputs") or SWIFT_INPUTS,
         "%%GENERATED%%": html.escape(_format_generated_at(data["generated_at"])),
+    }
+
+
+def _summary_fields(summary):
+    total = summary["total_functions"] or 1
+    return {
         "%%TOTAL%%": f"{summary['total_functions']:,}",
         "%%CRAP_N%%": f"{summary['crap_functions']:,}",
         "%%CRAP_PCT%%": f"{summary['crap_percentage']:.1f}",
         "%%OK_N%%": f"{summary['pass_functions']:,}",
         "%%ZERO_N%%": f"{summary['zero_coverage_functions']:,}",
-        "%%CRAP_W%%": share(summary["crap_functions"]),
-        "%%OK_W%%": share(summary["pass_functions"]),
+        "%%CRAP_W%%": f"{summary['crap_functions'] / total * 100:.4g}",
+        "%%OK_W%%": f"{summary['pass_functions'] / total * 100:.4g}",
         "%%MAX%%": f"{summary['max_crap']:.1f}",
         "%%AVG_CX%%": f"{summary['average_complexity']:.1f}",
         "%%AVG_COV%%": f"{summary['average_coverage']:.1f}",
         "%%SKIPPED%%": f"{summary.get('skipped_implicit_closures', 0):,}",
+    }
+
+
+def _context_fields(data, roots):
+    threshold = data["threshold"]
+    return {
         "%%T%%": f"{threshold:g}",
-        "%%DIR_OPTIONS%%": dir_options,
-        "%%PROJECT%%": html.escape(project),
-        "%%SCOPE%%": html.escape(", ".join(r.rstrip("/") for r in roots) or "all sources"),
+        "%%DIR_OPTIONS%%": _dir_options(data["functions"], roots),
+        "%%PROJECT%%": html.escape(data.get("project") or "Project"),
+        "%%SCOPE%%": html.escape(_scope(roots)),
         "%%STRIP_JS%%": json.dumps(roots[0] if len(roots) == 1 else ""),
         "%%T_JS%%": json.dumps(threshold),
         # Escape "</" so no identifier can ever close the <script> element.
-        "%%DATA%%": json.dumps(functions, separators=(",", ":")).replace("</", "<\\/"),
+        "%%DATA%%": json.dumps(data["functions"], separators=(",", ":")).replace("</", "<\\/"),
     }
-    page = HTML_TEMPLATE
-    for token, value in replacements.items():
-        page = page.replace(token, value)
-    return page
+
+
+def _scope(roots):
+    return ", ".join(r.rstrip("/") for r in roots) or "all sources"
+
+
+def _dir_options(functions, roots):
+    directories = sorted({os.path.dirname(fn["file"]) for fn in functions})
+    return "\n".join(
+        f'<option value="{html.escape(d)}/">{html.escape(_dir_label(d, roots))}</option>'
+        for d in directories
+    )
+
+
+def _dir_label(directory, roots):
+    """A directory as shown in the report: without the source root, "/" for the root itself."""
+    return display_path(directory + "/", roots).rstrip("/") or "/"
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1322,9 +1376,15 @@ update();
 
 def print_terminal_summary(data: dict, comparison: dict = None) -> None:
     """Prints a styled terminal summary of CRAP scores and comparison against baseline."""
-    s = data["summary"]
     thresh = data["threshold"]
+    _print_totals(data["summary"], thresh)
+    _print_failing([f for f in data["functions"] if f["is_crap"]], thresh)
+    if comparison is not None:
+        _print_comparison(comparison)
+    print("=" * 70 + "\n")
 
+
+def _print_totals(s, thresh):
     print("\n" + "=" * 70)
     print("                    CRAP SCORE RISK ANALYSIS")
     print("=" * 70)
@@ -1343,34 +1403,37 @@ def print_terminal_summary(data: dict, comparison: dict = None) -> None:
     print(f"Average Complexity  : {s['average_complexity']:.1f}")
     print(f"Average Coverage    : {s['average_coverage']:.1f}%")
 
+
+_SHOWN_FAILING = 15
+
+
+def _print_failing(crap_list, thresh):
     print("-" * 70)
     print(f"FAILING FUNCTIONS (CRAP > {thresh:g}):")
     print("  CRAP   COMP    COV%  LOCATION & FUNCTION")
     print("-" * 70)
-
-    crap_list = [f for f in data["functions"] if f["is_crap"]]
-    for item in crap_list[:15]:
-        loc = f"{item['file']}:{item['line']}"
-        name = item["name"]
-        if len(name) > 42:
-            name = name[:39] + "..."
+    for item in crap_list[:_SHOWN_FAILING]:
         print(
-            f" \033[1;31m{item['crap']:6.1f}\033[0m  {item['complexity']:4d}  {item['coverage']:5.1f}%  {loc} ({name})"
+            f" \033[1;31m{item['crap']:6.1f}\033[0m  {item['complexity']:4d}  {item['coverage']:5.1f}%  "
+            f"{item['file']}:{item['line']} ({_shorten(item['name'], 42)})"
         )
+    if len(crap_list) > _SHOWN_FAILING:
+        print(f"  ... and {len(crap_list) - _SHOWN_FAILING} more high-risk functions.")
 
-    if len(crap_list) > 15:
-        print(f"  ... and {len(crap_list) - 15} more high-risk functions.")
 
-    if comparison is not None:
-        print("-" * 70)
-        if not comparison["usable"]:
-            print("\033[1;33mBaseline has no per-function keys; regenerate it with `crap baseline`.\033[0m")
-        else:
-            print(f"BASELINE: {len(comparison['new'])} new failing, "
-                  f"{len(comparison['worse'])} worse, {comparison['fixed']} fixed")
-            for item in comparison["new"]:
-                print(f" \033[1;31mNEW  \033[0m {item['crap']:6.1f}  {item['file']}:{item['line']} ({item['name']})")
-            for item in comparison["worse"]:
-                print(f" \033[1;31mWORSE\033[0m {item['baseline_crap']:6.1f} → {item['crap']:.1f}  "
-                      f"{item['file']}:{item['line']} ({item['name']})")
-    print("=" * 70 + "\n")
+def _shorten(name, width):
+    return name if len(name) <= width else name[:width - 3] + "..."
+
+
+def _print_comparison(comparison):
+    print("-" * 70)
+    if not comparison["usable"]:
+        print("\033[1;33mBaseline has no per-function keys; regenerate it with `crap baseline`.\033[0m")
+        return
+    print(f"BASELINE: {len(comparison['new'])} new failing, "
+          f"{len(comparison['worse'])} worse, {comparison['fixed']} fixed")
+    for item in comparison["new"]:
+        print(f" \033[1;31mNEW  \033[0m {item['crap']:6.1f}  {item['file']}:{item['line']} ({item['name']})")
+    for item in comparison["worse"]:
+        print(f" \033[1;31mWORSE\033[0m {item['baseline_crap']:6.1f} → {item['crap']:.1f}  "
+              f"{item['file']}:{item['line']} ({item['name']})")

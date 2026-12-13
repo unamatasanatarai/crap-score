@@ -81,12 +81,16 @@ class ComplexityTests(unittest.TestCase):
     def test_lexer_edge_cases(self):
         self.assertEqual(cx('let s = "a \\" if a && b"\nif c {}'), 2)  # escaped quote
         self.assertEqual(cx('let s = "unterminated\nif a {}'), 2)
+        self.assertEqual(cx('if a {}\nlet s = "open at the end'), 2)
         self.assertEqual(cx("/* unterminated if a"), 1)
         self.assertEqual(cx("let x = a ?? b +"), 2)  # operator at the end of the text
 
     def test_number_literals(self):
         texts = [t.text for t in crap.lex_swift("1.5e-3 + 0x1p+4 - x.0")]
         self.assertEqual(texts, ["1.5e-3", "+", "0x1p+4", "-", "x", ".", "0"])
+
+    def test_token_repr(self):
+        self.assertEqual(repr(crap.lex_swift("if")[0]), "Token(1:1 kw 'if')")
 
     def test_advance_stops_at_the_end(self):
         lexer = crap._Lexer("ab")

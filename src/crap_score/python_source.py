@@ -40,15 +40,37 @@ def _is_wildcard(case) -> bool:
 
 
 def _decisions(node) -> int:
-    if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.For, ast.AsyncFor, ast.ExceptHandler)):
-        return 1
-    if isinstance(node, ast.BoolOp):
-        return len(node.values) - 1
-    if isinstance(node, ast.comprehension):
-        return 1 + len(node.ifs)
-    if isinstance(node, ast.match_case):
-        return 0 if _is_wildcard(node) else 1
-    return 0
+    rule = _DECISION_RULES.get(type(node))
+    return rule(node) if rule else 0
+
+
+def _one(_node) -> int:
+    return 1
+
+
+def _bool_op(node) -> int:
+    return len(node.values) - 1  # `a and b and c`: two decisions
+
+
+def _comprehension(node) -> int:
+    return 1 + len(node.ifs)
+
+
+def _match_case(node) -> int:
+    return int(not _is_wildcard(node))
+
+
+_DECISION_RULES = {
+    ast.If: _one,
+    ast.IfExp: _one,
+    ast.While: _one,
+    ast.For: _one,
+    ast.AsyncFor: _one,
+    ast.ExceptHandler: _one,
+    ast.BoolOp: _bool_op,
+    ast.comprehension: _comprehension,
+    ast.match_case: _match_case,
+}
 
 
 def _walk_own(nodes):
@@ -58,11 +80,17 @@ def _walk_own(nodes):
     while stack:
         node = stack.pop()
         yield node
-        if isinstance(node, _FUNCTIONS):
-            stack.extend(node.decorator_list)
-            stack.extend(d for d in node.args.defaults + node.args.kw_defaults if d is not None)
-        else:
-            stack.extend(ast.iter_child_nodes(node))
+        stack.extend(_own_children(node))
+
+
+def _own_children(node):
+    if isinstance(node, _FUNCTIONS):
+        return [*node.decorator_list, *_defaults(node.args)]
+    return ast.iter_child_nodes(node)
+
+
+def _defaults(args):
+    return [d for d in args.defaults + args.kw_defaults if d is not None]
 
 
 def complexity_of_node(func) -> int:
@@ -182,16 +210,27 @@ def extract_function_data(
     """Scores every function in the files of a coverage.py JSON report that lie under one of
     `source_roots`. Relative paths in the report are taken relative to `project_dir`, where
     `coverage run` is expected to have run."""
-    if report is None:
-        with open(report_json_path, "r", encoding="utf-8") as f:
-            report = json.load(f)
-
+    report = _load_report(report_json_path, report)
     root = os.path.abspath(project_dir) + "/"
     roots = normalize_roots(source_roots)
-    records = []
+    records = [
+        record
+        for path, file_cov in _measured_files(report, root, roots)
+        for record in _score_file(path, path[len(root):], file_cov, threshold)
+    ]
+    return build_report(records, root, roots, threshold, project_name, 0, PYTHON_INPUTS)
+
+
+def _load_report(path, report):
+    if report is not None:
+        return report
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _measured_files(report, root, roots):
+    """(absolute path, coverage) of the Python files in the report under the source roots."""
     for name, file_cov in sorted(report.get("files", {}).items()):
         path = os.path.normpath(os.path.join(root, name))
-        if not path.endswith(".py") or not in_source_roots(path, root, roots):
-            continue
-        records.extend(_score_file(path, path[len(root):], file_cov, threshold))
-    return build_report(records, root, roots, threshold, project_name, 0, PYTHON_INPUTS)
+        if path.endswith(".py") and in_source_roots(path, root, roots):
+            yield path, file_cov

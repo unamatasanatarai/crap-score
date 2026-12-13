@@ -100,21 +100,28 @@ def load_settings(args) -> dict:
     """Defaults < .crap.toml < command-line options. Adds `project_dir` and `config_path`."""
     start = os.path.abspath(args.directory or os.getcwd())
     config_path = os.path.abspath(args.config) if args.config else find_config(start)
-    settings = dict(DEFAULTS)
-    if config_path:
-        try:
-            with open(config_path, "rb") as f:
-                loaded = tomllib.load(f)
-        except (OSError, tomllib.TOMLDecodeError) as e:
-            raise UsageError(f"cannot read {config_path}: {e}") from e
-        unknown = sorted(set(loaded) - set(DEFAULTS))
-        if unknown:
-            raise UsageError(f"{config_path}: unknown setting(s): {', '.join(unknown)}")
-        settings.update(loaded)
-        project_dir = os.path.dirname(config_path)
-    else:
-        project_dir = start
+    settings = {**DEFAULTS, **read_config(config_path), **command_line_overrides(args)}
+    project_dir = os.path.dirname(config_path) if config_path else start
+    return resolve_settings(settings, project_dir, config_path)
 
+
+def read_config(config_path) -> dict:
+    """The settings in a .crap.toml (none without one); unknown keys are an error."""
+    if not config_path:
+        return {}
+    try:
+        with open(config_path, "rb") as f:
+            loaded = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise UsageError(f"cannot read {config_path}: {e}") from e
+    unknown = sorted(set(loaded) - set(DEFAULTS))
+    if unknown:
+        raise UsageError(f"{config_path}: unknown setting(s): {', '.join(unknown)}")
+    return loaded
+
+
+def command_line_overrides(args) -> dict:
+    """The settings given on the command line; options left out are not included."""
     overrides = {
         "name": args.name,
         "source_roots": args.source_root,
@@ -123,17 +130,16 @@ def load_settings(args) -> dict:
         "threshold": args.threshold,
         "baseline": args.baseline,
         "report_dir": args.report_dir,
-        "include_implicit": True if args.include_implicit else None,
+        "include_implicit": args.include_implicit or None,
     }
-    settings.update({k: v for k, v in overrides.items() if v is not None})
+    return {k: v for k, v in overrides.items() if v is not None}
 
+
+def resolve_settings(settings: dict, project_dir: str, config_path) -> dict:
+    """Normalizes types and makes the paths absolute (relative to `project_dir`)."""
     if isinstance(settings["source_roots"], str):
         settings["source_roots"] = [settings["source_roots"]]
-    try:
-        settings["threshold"] = float(settings["threshold"])
-    except (TypeError, ValueError) as e:
-        raise UsageError(f"threshold must be a number, got {settings['threshold']!r}") from e
-
+    settings["threshold"] = parse_threshold(settings["threshold"])
     settings["project_dir"] = project_dir
     settings["config_path"] = config_path
     for key in ("export_json", "baseline", "report_dir"):
@@ -141,18 +147,18 @@ def load_settings(args) -> dict:
     return settings
 
 
+def parse_threshold(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError) as e:
+        raise UsageError(f"threshold must be a number, got {value!r}") from e
+
+
 def ensure_coverage(settings: dict, recompute: bool) -> None:
     export = settings["export_json"]
     if not recompute and os.path.exists(export):
         return
-    command = settings["coverage_command"]
-    if not command:
-        if recompute:
-            raise UsageError("--recompute needs coverage_command in .crap.toml or --coverage-command")
-        raise UsageError(
-            f"coverage export not found at {export}; create it with llvm-cov export or "
-            "`coverage json`, or set coverage_command in .crap.toml"
-        )
+    command = coverage_command(settings, recompute)
     print(f"==> Gathering coverage: {command}", flush=True)
     result = subprocess.run(command, shell=True, cwd=settings["project_dir"])
     # A failing test run still leaves usable coverage; only a missing export is fatal.
@@ -185,6 +191,19 @@ def score(settings: dict) -> dict:
         source_roots=settings["source_roots"],
         project_name=settings["name"],
         cov_data=cov_data,
+    )
+
+
+def coverage_command(settings: dict, recompute: bool) -> str:
+    """The configured coverage command; without one, an error that says how to get an export."""
+    command = settings["coverage_command"]
+    if command:
+        return command
+    if recompute:
+        raise UsageError("--recompute needs coverage_command in .crap.toml or --coverage-command")
+    raise UsageError(
+        f"coverage export not found at {settings['export_json']}; create it with llvm-cov export or "
+        "`coverage json`, or set coverage_command in .crap.toml"
     )
 
 
@@ -234,42 +253,52 @@ def load_comparison(command: str, data: dict, base_json: str):
 
 def run(args) -> int:
     if args.command == "init":
-        target = os.path.join(os.path.abspath(args.directory or os.getcwd()), CONFIG_NAME)
-        if os.path.exists(target):
-            raise UsageError(f"{target} already exists")
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(INIT_TEMPLATE)
-        print(f"Wrote {target}")
-        return 0
-
+        return write_config_template(args.directory)
     settings = load_settings(args)
     ensure_coverage(settings, args.recompute)
     data = score(settings)
-
     if args.command == "baseline":
-        base_json = settings["baseline"]
-        saved = write_outputs(data, base_json, os.path.splitext(base_json)[0] + ".html", base_json)
-        if not args.silent:
-            print_terminal_summary(data)
-        print_saved(saved)
-        return 0
+        return write_baseline(data, settings, args.silent)
+    return write_report(args.command, data, settings, args.silent)
 
+
+def write_config_template(directory) -> int:
+    target = os.path.join(os.path.abspath(directory or os.getcwd()), CONFIG_NAME)
+    if os.path.exists(target):
+        raise UsageError(f"{target} already exists")
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(INIT_TEMPLATE)
+    print(f"Wrote {target}")
+    return 0
+
+
+def write_baseline(data: dict, settings: dict, silent: bool) -> int:
+    base_json = settings["baseline"]
+    saved = write_outputs(data, base_json, os.path.splitext(base_json)[0] + ".html", base_json)
+    if not silent:
+        print_terminal_summary(data)
+    print_saved(saved)
+    return 0
+
+
+def write_report(command: str, data: dict, settings: dict, silent: bool) -> int:
+    """`check` and `report`: writes the report, then gates (`check` only). Returns the exit code."""
     report_dir = settings["report_dir"]
     # The report is written even when `check` then finds no baseline; it is announced either way.
     saved = write_outputs(data, os.path.join(report_dir, "report.json"), os.path.join(report_dir, "report.html"),
                           settings["baseline"])
     try:
-        comparison = load_comparison(args.command, data, settings["baseline"])
-        if not args.silent:
+        comparison = load_comparison(command, data, settings["baseline"])
+        if not silent:
             print_terminal_summary(data, comparison)
     finally:
         print_saved(saved)
+    return 1 if gate_fails(comparison) else 0
 
-    if comparison is not None and (
-        not comparison["usable"] or comparison["new"] or comparison["worse"]
-    ):
-        return 1
-    return 0
+
+def gate_fails(comparison) -> bool:
+    """A usable baseline is required, and no failing function may be new or worse."""
+    return comparison is not None and (not comparison["usable"] or comparison["new"] or comparison["worse"])
 
 
 def build_parser() -> argparse.ArgumentParser:
