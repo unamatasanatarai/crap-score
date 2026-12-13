@@ -191,6 +191,12 @@ class CliTests(unittest.TestCase):
         self.assertTrue(set(loaded) <= set(cli.DEFAULTS))
         self.assertEqual(self.crap("init", "-C", self.root)[0], 2)
 
+    def test_baseline_prints_the_summary_unless_silent(self):
+        code, out, _ = self.crap("baseline", "-C", self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("CRAP SCORE RISK ANALYSIS", out)
+        self.assertNotIn("BASELINE:", out)
+
 
 if __name__ == "__main__":
     unittest.main()

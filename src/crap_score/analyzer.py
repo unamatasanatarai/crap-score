@@ -45,6 +45,7 @@ KEYWORDS = {
 }
 OPERATOR_CHARS = set("/=-+!*%<>&|^~?.")
 DIRECTIVES = {"#if", "#elseif", "#else", "#endif", "#sourceLocation", "#warning", "#error"}
+_PAREN_DEPTH = {"(": 1, ")": -1}
 
 
 class Token:
@@ -85,6 +86,11 @@ class _Lexer:
         self.col = 1
         self.tokens = []
         self.space = True
+        # Characters that pick their lexer on their own; the rest go through `_classified`.
+        self._dispatch = {c: self.skip_space for c in " \t\r\n"}
+        self._dispatch.update({
+            '"': self.lex_string, "`": self.lex_backtick, "#": self.lex_hash, "/": self.lex_slash,
+        })
 
     # -- cursor -------------------------------------------------------------------------------------
     def peek(self, k=0):
@@ -114,38 +120,55 @@ class _Lexer:
         """Lexes code. In an interpolation, returns after the `)` that closes it."""
         depth = 0
         while self.i < self.n:
-            c = self.peek()
-            if c in " \t\r\n":
-                self.space = True
-                self.advance()
-            elif self.startswith("//"):
-                self.skip_line_comment()
-            elif self.startswith("/*"):
-                self.skip_block_comment()
-            elif c == "#" and self._string_start(self.i) is not None:
-                self.lex_string()
-            elif c == '"':
-                self.lex_string()
-            elif c == "#":
-                self.lex_pound()
-            elif c == "`":
-                self.lex_backtick()
-            elif _is_ident_start(c):
-                self.lex_ident()
-            elif c.isdigit():
-                self.lex_number()
-            elif c in OPERATOR_CHARS:
-                self.lex_operator()
+            handler = self._handler(self.peek())
+            if handler is not None:
+                handler()
             else:
-                if interpolation and c == "(":
-                    depth += 1
-                elif interpolation and c == ")":
-                    if depth == 0:
-                        self.advance()
-                        return
-                    depth -= 1
-                self.emit("punct", c, self.line, self.col)
+                depth = self.lex_punct(interpolation, depth)
+                if depth < 0:
+                    return
+
+    def _handler(self, c):
+        """The method that lexes the token starting with `c`, or None for punctuation."""
+        return self._dispatch.get(c) or self._classified(c)
+
+    def _classified(self, c):
+        if _is_ident_start(c):
+            return self.lex_ident
+        if c.isdigit():
+            return self.lex_number
+        return self.lex_operator if c in OPERATOR_CHARS else None
+
+    def lex_punct(self, interpolation, depth):
+        """Emits one punctuation character. Returns the paren depth inside an interpolation, which
+        drops below zero (with the character consumed but not emitted) at the `)` that closes it."""
+        c = self.peek()
+        if interpolation:
+            depth += _PAREN_DEPTH.get(c, 0)
+            if depth < 0:
                 self.advance()
+                return depth
+        self.emit("punct", c, self.line, self.col)
+        self.advance()
+        return depth
+
+    def skip_space(self):
+        self.space = True
+        self.advance()
+
+    def lex_slash(self):
+        if self.startswith("//"):
+            self.skip_line_comment()
+        elif self.startswith("/*"):
+            self.skip_block_comment()
+        else:
+            self.lex_operator()
+
+    def lex_hash(self):
+        if self._string_start(self.i) is not None:
+            self.lex_string()
+        else:
+            self.lex_pound()
 
     def skip_line_comment(self):
         while self.i < self.n and self.peek() != "\n":
@@ -291,38 +314,62 @@ def complexity_of_tokens(tokens):
     (`if case`, `for case`), keywords used as member names (`.default`, `x.for`) or as argument
     labels (`f(x, for: y)`, `func f(for x: T)`).
     """
-    total = 1
-    n = len(tokens)
-    i = 0
-    while i < n:
-        t = tokens[i]
-        prev = tokens[i - 1] if i > 0 else None
-        member = prev is not None and prev.text == "." or (prev is not None and prev.kind == "op" and prev.text.endswith("."))
-        if t.kind == "kw" and not member and not _is_argument_label(tokens, i):
-            if t.text in CONDITION_KEYWORDS:
-                total += 1
-                total += _extra_conditions(tokens, i + 1)
-            elif t.text in ("for", "catch"):
-                total += 1
-            elif t.text == "case":
-                if prev is None or prev.text not in ("if", "guard", "while", "for", ","):
-                    total += 1
-        elif t.kind == "op":
-            if t.text in ("&&", "||", "??"):
-                total += 1
-            elif t.text == "?" and t.space_before:
-                total += 1
-        i += 1
-    return total
+    return 1 + sum(_decisions_at(tokens, i) for i in range(len(tokens)))
+
+
+def _decisions_at(tokens, i):
+    """Decision points the token at i adds."""
+    t = tokens[i]
+    if t.kind == "op":
+        return _operator_decisions(t)
+    if _is_branch_keyword(tokens, i):
+        return _keyword_decisions(tokens, i)
+    return 0
+
+
+def _operator_decisions(t):
+    if t.text == "?":
+        return int(t.space_before)  # ternary; `a?.b`, `try?` and `Int?` have no space before
+    return int(t.text in ("&&", "||", "??"))
+
+
+def _is_branch_keyword(tokens, i):
+    """A keyword, and not one used as a member name or an argument label."""
+    return tokens[i].kind == "kw" and not _is_member(tokens, i) and not _is_argument_label(tokens, i)
+
+
+def _keyword_decisions(tokens, i):
+    text = tokens[i].text
+    if text in CONDITION_KEYWORDS:
+        return 1 + _extra_conditions(tokens, i + 1)
+    if text == "case":
+        return int(not _is_pattern_condition(tokens, i))
+    return int(text in ("for", "catch"))
+
+
+def _is_pattern_condition(tokens, i):
+    """`case` inside a condition (`if case`, `for case`, `guard x, case`) is not a switch label."""
+    return i > 0 and tokens[i - 1].text in ("if", "guard", "while", "for", ",")
+
+
+def _is_member(tokens, i):
+    """`.default`, `x.for`: the token follows a `.` (alone, or ending an operator such as `?.`)."""
+    return i > 0 and tokens[i - 1].kind == "op" and tokens[i - 1].text.endswith(".")
+
+
+_NO_TOKEN = Token(0, 0, "", "", False)
+
+
+def _token_at(tokens, j):
+    return tokens[j] if j < len(tokens) else _NO_TOKEN
 
 
 def _is_argument_label(tokens, i):
     """A keyword used as an argument label: `f(x, for: y)`, or `func f(for x: T)` in a declaration."""
-    nxt = tokens[i + 1] if i + 1 < len(tokens) else None
-    if nxt is not None and nxt.text == ":":
+    nxt = _token_at(tokens, i + 1)
+    if nxt.text == ":":
         return True
-    after = tokens[i + 2] if i + 2 < len(tokens) else None
-    return tokens[i].text == "for" and nxt is not None and nxt.kind == "id" and after is not None and after.text == ":"
+    return tokens[i].text == "for" and nxt.kind == "id" and _token_at(tokens, i + 2).text == ":"
 
 
 def _extra_conditions(tokens, i):
@@ -414,28 +461,145 @@ class _SourceFile:
 
 def _merge_duplicates(functions):
     """One record per source location; execution counts of identical region layouts are summed."""
-    merged = {}
-    order = []
+    merged = {}  # insertion ordered: a replaced record keeps the place of the first one
     for fn in functions:
-        regions = fn.get("regions") or []
-        if not regions:
-            continue
-        key = (fn["filenames"][0], regions[0][0], regions[0][1])
-        if key not in merged:
-            merged[key] = {**fn, "regions": [list(r) for r in regions]}
-            order.append(key)
-            continue
-        kept = merged[key]
-        same_layout = len(kept["regions"]) == len(regions) and all(
-            a[:4] == b[:4] for a, b in zip(kept["regions"], regions)
-        )
-        if same_layout:
-            for a, b in zip(kept["regions"], regions):
-                a[4] += b[4]
-            kept["count"] = kept.get("count", 0) + fn.get("count", 0)
-        elif sum(r[4] > 0 for r in regions) > sum(r[4] > 0 for r in kept["regions"]):
-            merged[key] = {**fn, "regions": [list(r) for r in regions]}
-    return [merged[k] for k in order]
+        regions = fn.get("regions")
+        if regions:
+            key = (fn["filenames"][0], regions[0][0], regions[0][1])
+            kept = merged.get(key)
+            merged[key] = _copy_record(fn) if kept is None else _merge_record(kept, fn)
+    return list(merged.values())
+
+
+def _copy_record(fn):
+    return {**fn, "regions": [list(r) for r in fn["regions"]]}
+
+
+def _merge_record(kept, fn):
+    """Sums `fn` into `kept` when their regions line up; otherwise keeps the one with more regions hit."""
+    if _same_layout(kept["regions"], fn["regions"]):
+        for a, b in zip(kept["regions"], fn["regions"]):
+            a[4] += b[4]
+        kept["count"] = kept.get("count", 0) + fn.get("count", 0)
+        return kept
+    if _regions_hit(fn) > _regions_hit(kept):
+        return _copy_record(fn)
+    return kept
+
+
+def _same_layout(a, b):
+    return len(a) == len(b) and all(x[:4] == y[:4] for x, y in zip(a, b))
+
+
+def _regions_hit(fn):
+    return sum(r[4] > 0 for r in fn["regions"])
+
+
+def _region_kind(r):
+    return r[7] if len(r) > 7 else REGION_CODE
+
+
+class _Sources(dict):
+    """Source files by path, read and lexed on first use."""
+
+    def __missing__(self, path):
+        src = self[path] = _SourceFile(path)
+        return src
+
+
+class _Entry:
+    """One coverage record located in its source file, in character positions."""
+
+    def __init__(self, fn, name, sources):
+        self.fn = fn
+        self.name = name
+        self.path = fn["filenames"][0]
+        self.src = sources[self.path]
+        regions = fn["regions"]
+        self.start = self.src.char_pos(regions[0][0], regions[0][1])
+        self.end = max(self.src.char_pos(r[2], r[3]) for r in regions)
+        self.skipped = [
+            (self.src.char_pos(r[0], r[1]), self.src.char_pos(r[2], r[3]))
+            for r in regions
+            if _region_kind(r) == REGION_SKIPPED
+        ]
+        self.implicit = "implicit closure" in name
+
+    def holes(self, ranges):
+        """Ranges of other records (closures, local functions) that lie inside this one."""
+        return [r for r in ranges.get(self.path, ()) if self._strictly_contains(*r)]
+
+    def _strictly_contains(self, s, e):
+        return self.start <= s and e <= self.end and (s, e) != (self.start, self.end)
+
+
+def _load_export(path, cov_data):
+    if cov_data is not None:
+        return cov_data
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Export file not found: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _app_functions(cov_data, root, roots):
+    """The records of files under the source roots, duplicates merged."""
+    all_functions = cov_data.get("data", [{}])[0].get("functions", [])
+    return _merge_duplicates(
+        fn for fn in all_functions
+        if fn.get("filenames") and in_source_roots(fn["filenames"][0], root, roots)
+    )
+
+
+def _explicit_ranges(entries):
+    """Source ranges by file of every record except implicit closures. Explicit closures and local
+    functions are scored on their own and cut out of their parents; implicit closures (the right side
+    of &&, ||, ??, autoclosure arguments) stay in their parent."""
+    by_file = {}
+    for e in entries:
+        if not e.implicit:
+            by_file.setdefault(e.path, []).append((e.start, e.end))
+    return by_file
+
+
+def _scored_entries(entries, include_implicit):
+    return [e for e in entries if include_implicit or not e.implicit]
+
+
+def _region_coverage(fn):
+    """(covered, total, fraction) of the code regions; a record without any counts by its call count."""
+    code = _code_regions(fn)
+    covered = sum(r[4] > 0 for r in code)
+    if code:
+        return covered, len(code), covered / len(code)
+    return 0, 0, float(fn.get("count", 0) > 0)
+
+
+def _code_regions(fn):
+    return [r for r in fn["regions"] if _region_kind(r) == REGION_CODE]
+
+
+def _score_entry(e, ranges, root, threshold):
+    tokens = e.src.tokens_in(e.start, e.end, e.holes(ranges) + e.skipped)
+    complexity = complexity_of_tokens(tokens)
+    covered, total, cov_fraction = _region_coverage(e.fn)
+    crap_score = calculate_crap(complexity, cov_fraction)
+    rel_path = e.path[len(root):] if e.path.startswith(root) else e.path
+    return {
+        "id": f"{rel_path}:{e.start[0]}:{e.name}",
+        "file": rel_path,
+        "line": e.start[0],
+        "end_line": e.end[0],
+        "name": e.name,
+        "raw_symbol": e.fn["name"],
+        "call_count": e.fn.get("count", 0),
+        "complexity": complexity,
+        "coverage": round(cov_fraction * 100, 1),
+        "covered_regions": covered,
+        "total_regions": total,
+        "crap": crap_score,
+        "is_crap": crap_score > threshold,
+    }
 
 
 def extract_function_data(
@@ -450,82 +614,17 @@ def extract_function_data(
     """Parses llvm-cov export.json (or its already loaded `cov_data`) and computes CRAP scores for every
     function in a file under one of `source_roots` (paths relative to `project_dir`; empty means every
     file inside `project_dir`)."""
-    if cov_data is None:
-        if not os.path.exists(export_json_path):
-            raise FileNotFoundError(f"Export file not found: {export_json_path}")
-        with open(export_json_path, "r", encoding="utf-8") as f:
-            cov_data = json.load(f)
-
+    cov_data = _load_export(export_json_path, cov_data)
     root = os.path.abspath(project_dir) + "/"
     roots = normalize_roots(source_roots)
-    all_functions = cov_data.get("data", [{}])[0].get("functions", [])
-    app_funcs = _merge_duplicates(
-        fn for fn in all_functions
-        if fn.get("filenames") and in_source_roots(fn["filenames"][0], root, roots)
-    )
+    app_funcs = _app_functions(cov_data, root, roots)
     names = demangle_symbols([fn["name"] for fn in app_funcs])
-
-    sources = {}
-    entries = []  # (fn, name, file, start, end, skipped ranges) in character positions
-    for fn, name in zip(app_funcs, names):
-        path = fn["filenames"][0]
-        if path not in sources:
-            sources[path] = _SourceFile(path)
-        src = sources[path]
-        regions = fn["regions"]
-        start = src.char_pos(regions[0][0], regions[0][1])
-        end = max(src.char_pos(r[2], r[3]) for r in regions)
-        skipped = [
-            (src.char_pos(r[0], r[1]), src.char_pos(r[2], r[3]))
-            for r in regions
-            if len(r) > 7 and r[7] == REGION_SKIPPED
-        ]
-        entries.append((fn, name, path, start, end, skipped))
-
-    # Explicit closures and local functions are scored on their own: cut them out of their parents.
-    # Implicit closures (the right side of &&, ||, ??, autoclosure arguments) stay in their parent.
-    by_file = {}
-    for e in entries:
-        if "implicit closure" not in e[1]:
-            by_file.setdefault(e[2], []).append((e[3], e[4]))
-
-    records = []
-    skipped_implicit = 0
-    for fn, name, path, start, end, skipped in entries:
-        implicit = "implicit closure" in name
-        if implicit and not include_implicit:
-            skipped_implicit += 1
-            continue
-        holes = [
-            (s, e) for s, e in by_file.get(path, [])
-            if start <= s and e <= end and (s, e) != (start, end)
-        ]
-        tokens = sources[path].tokens_in(start, end, holes + skipped)
-        complexity = complexity_of_tokens(tokens)
-
-        code = [r for r in fn["regions"] if len(r) <= 7 or r[7] == REGION_CODE]
-        covered = sum(1 for r in code if r[4] > 0)
-        cov_fraction = covered / len(code) if code else (1.0 if fn.get("count", 0) > 0 else 0.0)
-        crap_score = calculate_crap(complexity, cov_fraction)
-        rel_path = path[len(root):] if path.startswith(root) else path
-        records.append(
-            {
-                "id": f"{rel_path}:{start[0]}:{name}",
-                "file": rel_path,
-                "line": start[0],
-                "end_line": end[0],
-                "name": name,
-                "raw_symbol": fn["name"],
-                "call_count": fn.get("count", 0),
-                "complexity": complexity,
-                "coverage": round(cov_fraction * 100, 1),
-                "covered_regions": covered,
-                "total_regions": len(code),
-                "crap": crap_score,
-                "is_crap": crap_score > threshold,
-            }
-        )
-
+    sources = _Sources()
+    entries = [_Entry(fn, name, sources) for fn, name in zip(app_funcs, names)]
+    ranges = _explicit_ranges(entries)
+    scored = _scored_entries(entries, include_implicit)
+    records = [_score_entry(e, ranges, root, threshold) for e in scored]
+    skipped_implicit = len(entries) - len(scored)
     return build_report(records, root, roots, threshold, project_name, skipped_implicit, SWIFT_INPUTS)
 
 
@@ -1265,7 +1364,7 @@ def print_terminal_summary(data: dict, comparison: dict = None) -> None:
     if comparison is not None:
         print("-" * 70)
         if not comparison["usable"]:
-            print("\033[1;33mBaseline has no per-function keys; regenerate it with --baseline.\033[0m")
+            print("\033[1;33mBaseline has no per-function keys; regenerate it with `crap baseline`.\033[0m")
         else:
             print(f"BASELINE: {len(comparison['new'])} new failing, "
                   f"{len(comparison['worse'])} worse, {comparison['fixed']} fixed")

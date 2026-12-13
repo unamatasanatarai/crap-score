@@ -116,47 +116,59 @@ def _in(line, start, end, holes):
     return start <= line <= end and not any(hs <= line <= he for hs, he in holes)
 
 
-def _score_file(path, rel_path, file_cov, threshold):
+def _parse(path, rel_path):
+    """The module's `ast`, or None (with a warning) when it cannot be read or parsed."""
     try:
         with open(path, "rb") as f:
-            tree = ast.parse(f.read(), filename=path)
+            return ast.parse(f.read(), filename=path)
     except (OSError, SyntaxError, ValueError) as e:
         print(f"crap: warning: skipping {rel_path}: {e}", file=sys.stderr)
+        return None
+
+
+def _measured_lines(file_cov, lines_key, branches_key):
+    """One line number per statement, plus the source line of each branch arc, of one outcome."""
+    return [*set(file_cov.get(lines_key, ())), *_arc_sources(file_cov.get(branches_key, ()))]
+
+
+def _arc_sources(arcs):
+    return [a[0] for a in arcs if a]
+
+
+def _score_function(name, func, holes, ran_lines, missed_lines, rel_path, threshold):
+    start, end = _body_range(func)
+    ran = sum(_in(n, start, end, holes) for n in ran_lines)
+    not_ran = sum(_in(n, start, end, holes) for n in missed_lines)
+    total = ran + not_ran
+    cov_fraction = ran / total if total else 0.0
+    complexity = complexity_of_node(func)
+    crap_score = calculate_crap(complexity, cov_fraction)
+    return {
+        "id": f"{rel_path}:{func.lineno}:{name}",
+        "file": rel_path,
+        "line": func.lineno,
+        "end_line": end,
+        "name": name,
+        "raw_symbol": name,
+        "complexity": complexity,
+        "coverage": round(cov_fraction * 100, 1),
+        "covered_regions": ran,
+        "total_regions": total,
+        "crap": crap_score,
+        "is_crap": crap_score > threshold,
+    }
+
+
+def _score_file(path, rel_path, file_cov, threshold):
+    tree = _parse(path, rel_path)
+    if tree is None:
         return []
-
-    executed = set(file_cov.get("executed_lines", ()))
-    missing = set(file_cov.get("missing_lines", ()))
-    hit_arcs = [a for a in file_cov.get("executed_branches", ()) if a]
-    missed_arcs = [a for a in file_cov.get("missing_branches", ()) if a]
-
-    records = []
-    for name, func, holes in _collect_functions(tree):
-        start, end = _body_range(func)
-        ran = sum(1 for n in executed if _in(n, start, end, holes))
-        not_ran = sum(1 for n in missing if _in(n, start, end, holes))
-        ran += sum(1 for a in hit_arcs if _in(a[0], start, end, holes))
-        not_ran += sum(1 for a in missed_arcs if _in(a[0], start, end, holes))
-        total = ran + not_ran
-        cov_fraction = ran / total if total else 0.0
-        complexity = complexity_of_node(func)
-        crap_score = calculate_crap(complexity, cov_fraction)
-        records.append(
-            {
-                "id": f"{rel_path}:{func.lineno}:{name}",
-                "file": rel_path,
-                "line": func.lineno,
-                "end_line": end,
-                "name": name,
-                "raw_symbol": name,
-                "complexity": complexity,
-                "coverage": round(cov_fraction * 100, 1),
-                "covered_regions": ran,
-                "total_regions": total,
-                "crap": crap_score,
-                "is_crap": crap_score > threshold,
-            }
-        )
-    return records
+    ran_lines = _measured_lines(file_cov, "executed_lines", "executed_branches")
+    missed_lines = _measured_lines(file_cov, "missing_lines", "missing_branches")
+    return [
+        _score_function(name, func, holes, ran_lines, missed_lines, rel_path, threshold)
+        for name, func, holes in _collect_functions(tree)
+    ]
 
 
 def extract_function_data(

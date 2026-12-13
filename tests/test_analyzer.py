@@ -1,10 +1,14 @@
 """Tests for the CRAP analyzer. Run: make test"""
 
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from crap_score import analyzer as crap  # noqa: E402
@@ -71,6 +75,24 @@ class ComplexityTests(unittest.TestCase):
         self.assertEqual(cx("func f(for event: NSEvent, in view: V) {}"), 1)
         self.assertEqual(cx("for x in xs {}\nfor (a, b) in ps {}"), 3)
 
+    def test_directive_lines_end_at_comments(self):
+        self.assertEqual(cx("#if A /* x */ || B // if a\nif a {}\n#endif"), 2)
+
+    def test_lexer_edge_cases(self):
+        self.assertEqual(cx('let s = "a \\" if a && b"\nif c {}'), 2)  # escaped quote
+        self.assertEqual(cx('let s = "unterminated\nif a {}'), 2)
+        self.assertEqual(cx("/* unterminated if a"), 1)
+        self.assertEqual(cx("let x = a ?? b +"), 2)  # operator at the end of the text
+
+    def test_number_literals(self):
+        texts = [t.text for t in crap.lex_swift("1.5e-3 + 0x1p+4 - x.0")]
+        self.assertEqual(texts, ["1.5e-3", "+", "0x1p+4", "-", "x", ".", "0"])
+
+    def test_advance_stops_at_the_end(self):
+        lexer = crap._Lexer("ab")
+        lexer.advance(5)
+        self.assertEqual((lexer.i, lexer.col), (2, 3))
+
     def test_crap_formula(self):
         self.assertEqual(crap.calculate_crap(5, 1.0), 5.0)
         self.assertEqual(crap.calculate_crap(5, 0.0), 30.0)
@@ -136,6 +158,24 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(len(data["functions"]), 1)
         self.assertEqual(data["functions"][0]["coverage"], 50.0)
 
+    def test_duplicates_with_different_layouts_keep_the_most_hit(self):
+        one = [region(1, 28, 5, 2, 1)]
+        two = [region(1, 28, 5, 2, 1), region(3, 10, 3, 22, 1)]
+        none = [region(1, 28, 5, 2, 0), region(3, 10, 3, 22, 0), region(4, 5, 4, 20, 0)]
+        data = self.run_extract([
+            {"name": "outer", "count": 1, "regions": one},
+            {"name": "outer", "count": 1, "regions": two},
+            {"name": "outer", "count": 0, "regions": none},
+            {"name": "empty", "count": 0, "regions": []},
+        ])
+        self.assertEqual(len(data["functions"]), 1)
+        self.assertEqual(data["functions"][0]["total_regions"], 2)
+        self.assertEqual(data["functions"][0]["coverage"], 100.0)
+
+    def test_missing_export_file(self):
+        with self.assertRaises(FileNotFoundError):
+            crap.extract_function_data("/nonexistent/export.json", "/nonexistent")
+
     def test_implicit_closures_stay_in_parent(self):
         data = self.run_extract([
             {"name": "outer", "count": 1, "regions": [region(1, 28, 5, 2, 1)]},
@@ -178,6 +218,23 @@ class PathTests(unittest.TestCase):
         self.assertEqual(crap._FILE_PREFIX.sub("", "Sources/App/Foo.swift:Foo.bar(a: Int)"), "Foo.bar(a: Int)")
         self.assertEqual(crap._FILE_PREFIX.sub("", "closure #1 in Foo.bar(a: Int)"), "closure #1 in Foo.bar(a: Int)")
 
+    def test_demangle_falls_back_to_the_raw_symbols(self):
+        def fake_run(stdout=None, error=None):
+            def run(*args, **kwargs):
+                if error:
+                    raise error
+                return subprocess.CompletedProcess(args, 0, stdout=stdout)
+            return run
+
+        symbols = ["$s1A3fooyyF", "$s1A3baryyF"]
+        with mock.patch.object(crap.subprocess, "run", fake_run("A.swift:A.foo()\nA.bar()\n")):
+            self.assertEqual(crap.demangle_symbols(symbols), ["A.foo()", "A.bar()"])
+        with mock.patch.object(crap.subprocess, "run", fake_run("only one\n")):
+            self.assertEqual(crap.demangle_symbols(symbols), symbols)
+        with mock.patch.object(crap.subprocess, "run", fake_run(error=FileNotFoundError("xcrun"))):
+            self.assertEqual(crap.demangle_symbols(symbols), symbols)
+        self.assertEqual(crap.demangle_symbols([]), [])
+
 
 class BaselineTests(unittest.TestCase):
     def fn(self, name, score, line=1):
@@ -192,6 +249,41 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual([r["name"] for r in result["new"]], ["d"])
         self.assertEqual([r["name"] for r in result["worse"]], ["b"])
         self.assertEqual(result["fixed"], 1)
+
+    def test_baseline_without_keys_is_not_usable(self):
+        now = [self.fn("a", 10)]
+        crap._assign_keys(now)
+        result = crap.compare_with_baseline({"functions": now}, {"functions": [self.fn("a", 10)]})
+        self.assertFalse(result["usable"])
+        self.assertEqual([r["name"] for r in result["new"]], ["a"])
+
+    def summary(self, functions, comparison=None):
+        crap._assign_keys(functions)
+        data = crap.build_report(functions, "/p/", (), 6, "Demo")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            crap.print_terminal_summary(data, comparison)
+        return out.getvalue()
+
+    def scored(self, name, score):
+        return {**self.fn(name, score), "complexity": 7, "coverage": 50.0, "covered_regions": 1}
+
+    def test_terminal_summary_truncates_names_and_lists(self):
+        rows = [self.scored(f"f{i:02d}" + "x" * 50, 30 - i) for i in range(17)]
+        text = self.summary(rows)
+        self.assertIn("f00" + "x" * 36 + "...", text)
+        self.assertIn("... and 2 more high-risk functions.", text)
+        self.assertNotIn("BASELINE", text)
+
+    def test_terminal_summary_reports_the_gate(self):
+        new, worse = self.scored("new", 9), self.scored("worse", 12)
+        comparison = {"usable": True, "new": [new], "worse": [{**worse, "baseline_crap": 8}], "fixed": 2}
+        text = self.summary([new, worse], comparison)
+        self.assertIn("BASELINE: 1 new failing, 1 worse, 2 fixed", text)
+        self.assertIn("NEW", text)
+        self.assertIn("8.0 → 12.0", text)
+        unusable = self.summary([self.scored("a", 9)], {"usable": False})
+        self.assertIn("Baseline has no per-function keys", unusable)
 
     def test_same_names_get_ordinals(self):
         rows = [self.fn("closure #1 in f", 1, line=9), self.fn("closure #1 in f", 1, line=3)]

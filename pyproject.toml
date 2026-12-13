@@ -1,6 +1,6 @@
 [project]
 name = "crap-score"
-version = "0.1.0"
+version = "0.1.1"
 description = "CRAP (Change Risk Anti-Patterns) scores for Swift (llvm-cov) and Python (coverage.py) code, gated against a baseline"
 readme = "README.md"
 requires-python = ">=3.11"
