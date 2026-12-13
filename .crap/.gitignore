@@ -1,0 +1,4 @@
+# Written by crap: only the baseline belongs in git.
+*
+!.gitignore
+!baseline.json

@@ -1,0 +1,304 @@
+"""`crap` command line: CRAP scores for a Swift project (llvm-cov export) or a Python project
+(coverage.py JSON report), gated against a baseline. The format of export_json is detected.
+
+  crap check      score, write the report, exit 1 when a failing function is new or worse than the baseline
+  crap baseline   accept the current scores as the new baseline
+  crap report     score and write the report, never fail
+  crap init       write a commented .crap.toml in the current directory
+
+Settings come from the nearest .crap.toml (searched upward from the current directory, or -C DIR);
+command-line options override it. Paths in the file are relative to the directory that holds it.
+
+Everything crap reads and writes lives in .crap/ by default. It writes a .gitignore there that keeps
+only the baseline in git; the coverage export and the reports are throwaway.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tomllib
+
+from . import __version__, python_source
+from .analyzer import (
+    DEFAULT_THRESHOLD,
+    compare_with_baseline,
+    extract_function_data,
+    generate_html_report,
+    print_terminal_summary,
+)
+
+CONFIG_NAME = ".crap.toml"
+WORK_DIR = ".crap"
+
+DEFAULTS = {
+    "name": "",
+    "source_roots": [],
+    "export_json": ".crap/coverage.json",
+    "coverage_command": "",
+    "threshold": DEFAULT_THRESHOLD,
+    "baseline": ".crap/baseline.json",
+    "report_dir": ".crap",
+    "include_implicit": False,
+}
+
+INIT_TEMPLATE = """\
+# CRAP score settings for `crap` (https://testing.googleblog.com/2011/02/this-code-is-crap.html).
+# Paths are relative to this file.
+
+# Everything crap reads and writes goes in .crap/; only .crap/baseline.json belongs in git
+# (crap writes a .crap/.gitignore that says so).
+
+# Shown in the report title; defaults to this directory's name.
+# name = "MyApp"
+
+# Only functions in files under these directories are scored; empty = every file in the project.
+source_roots = ["Sources"]
+
+# Coverage data; the format is detected:
+#   Swift:  llvm-cov export (`xcrun llvm-cov export -format=text ... > .crap/coverage.json`)
+#   Python: coverage.py JSON (`coverage run --branch -m pytest; coverage json -o .crap/coverage.json`)
+export_json = ".crap/coverage.json"
+
+# Shell command that (re)creates export_json, run in this directory when it is missing or with --recompute.
+# coverage_command = "./scripts/coverage.sh"
+
+# A function fails when its CRAP score is above this. 30 is the common limit.
+threshold = 30
+
+# Baseline that `crap check` compares against (`crap baseline` writes it, plus an .html next to it).
+# Commit this file.
+baseline = ".crap/baseline.json"
+
+# Where `crap check` and `crap report` write report.json and report.html.
+report_dir = ".crap"
+
+# Swift only: also score compiler-generated implicit closures (&&, ||, ??, autoclosures) on their own.
+include_implicit = false
+"""
+
+
+class UsageError(Exception):
+    pass
+
+
+def find_config(start: str):
+    """Nearest .crap.toml in `start` or one of its parents, or None."""
+    d = os.path.abspath(start)
+    while True:
+        candidate = os.path.join(d, CONFIG_NAME)
+        if os.path.isfile(candidate):
+            return candidate
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def load_settings(args) -> dict:
+    """Defaults < .crap.toml < command-line options. Adds `project_dir` and `config_path`."""
+    start = os.path.abspath(args.directory or os.getcwd())
+    config_path = os.path.abspath(args.config) if args.config else find_config(start)
+    settings = dict(DEFAULTS)
+    if config_path:
+        try:
+            with open(config_path, "rb") as f:
+                loaded = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise UsageError(f"cannot read {config_path}: {e}") from e
+        unknown = sorted(set(loaded) - set(DEFAULTS))
+        if unknown:
+            raise UsageError(f"{config_path}: unknown setting(s): {', '.join(unknown)}")
+        settings.update(loaded)
+        project_dir = os.path.dirname(config_path)
+    else:
+        project_dir = start
+
+    overrides = {
+        "name": args.name,
+        "source_roots": args.source_root,
+        "export_json": args.export_json,
+        "coverage_command": args.coverage_command,
+        "threshold": args.threshold,
+        "baseline": args.baseline,
+        "report_dir": args.report_dir,
+        "include_implicit": True if args.include_implicit else None,
+    }
+    settings.update({k: v for k, v in overrides.items() if v is not None})
+
+    if isinstance(settings["source_roots"], str):
+        settings["source_roots"] = [settings["source_roots"]]
+    try:
+        settings["threshold"] = float(settings["threshold"])
+    except (TypeError, ValueError) as e:
+        raise UsageError(f"threshold must be a number, got {settings['threshold']!r}") from e
+
+    settings["project_dir"] = project_dir
+    settings["config_path"] = config_path
+    for key in ("export_json", "baseline", "report_dir"):
+        settings[key] = os.path.normpath(os.path.join(project_dir, settings[key]))
+    return settings
+
+
+def ensure_coverage(settings: dict, recompute: bool) -> None:
+    export = settings["export_json"]
+    if not recompute and os.path.exists(export):
+        return
+    command = settings["coverage_command"]
+    if not command:
+        if recompute:
+            raise UsageError("--recompute needs coverage_command in .crap.toml or --coverage-command")
+        raise UsageError(
+            f"coverage export not found at {export}; create it with llvm-cov export or "
+            "`coverage json`, or set coverage_command in .crap.toml"
+        )
+    print(f"==> Gathering coverage: {command}", flush=True)
+    result = subprocess.run(command, shell=True, cwd=settings["project_dir"])
+    # A failing test run still leaves usable coverage; only a missing export is fatal.
+    if not os.path.exists(export):
+        raise UsageError(f"coverage command exited {result.returncode} and left no {export}")
+
+
+def score(settings: dict) -> dict:
+    """Scores the coverage file at export_json, as coverage.py JSON or as an llvm-cov export."""
+    path = settings["export_json"]
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cov_data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise UsageError(f"cannot read coverage export {path}: {e}") from e
+    if python_source.is_coverage_py_report(cov_data):
+        return python_source.extract_function_data(
+            path,
+            project_dir=settings["project_dir"],
+            threshold=settings["threshold"],
+            source_roots=settings["source_roots"],
+            project_name=settings["name"],
+            report=cov_data,
+        )
+    return extract_function_data(
+        export_json_path=path,
+        project_dir=settings["project_dir"],
+        include_implicit=settings["include_implicit"],
+        threshold=settings["threshold"],
+        source_roots=settings["source_roots"],
+        project_name=settings["name"],
+        cov_data=cov_data,
+    )
+
+
+def ensure_gitignore(directory: str, baseline: str) -> None:
+    """In a directory named .crap, ignore everything but the baseline (and this file).
+    An existing .gitignore is left alone; other directories are the user's to manage."""
+    if os.path.basename(os.path.normpath(directory)) != WORK_DIR:
+        return
+    path = os.path.join(directory, ".gitignore")
+    if os.path.exists(path):
+        return
+    lines = ["# Written by crap: only the baseline belongs in git.", "*", "!.gitignore"]
+    if os.path.dirname(baseline) == os.path.normpath(directory):
+        lines.append("!" + os.path.basename(baseline))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def write_outputs(data: dict, json_path: str, html_path: str, baseline: str) -> None:
+    for path in (json_path, html_path):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        ensure_gitignore(os.path.dirname(path), baseline)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(generate_html_report(data))
+    print(f"Saved CRAP JSON: {json_path}")
+    print(f"Saved CRAP HTML: {html_path}")
+
+
+def run(args) -> int:
+    if args.command == "init":
+        target = os.path.join(os.path.abspath(args.directory or os.getcwd()), CONFIG_NAME)
+        if os.path.exists(target):
+            raise UsageError(f"{target} already exists")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(INIT_TEMPLATE)
+        print(f"Wrote {target}")
+        return 0
+
+    settings = load_settings(args)
+    ensure_coverage(settings, args.recompute)
+    data = score(settings)
+
+    if args.command == "baseline":
+        base_json = settings["baseline"]
+        write_outputs(data, base_json, os.path.splitext(base_json)[0] + ".html", base_json)
+        if not args.silent:
+            print_terminal_summary(data)
+        return 0
+
+    report_dir = settings["report_dir"]
+    write_outputs(data, os.path.join(report_dir, "report.json"), os.path.join(report_dir, "report.html"),
+                  settings["baseline"])
+
+    comparison = None
+    if args.command == "check":
+        base_json = settings["baseline"]
+        if not os.path.exists(base_json):
+            raise UsageError(f"baseline not found at {base_json}; create it with `crap baseline`")
+        with open(base_json, "r", encoding="utf-8") as f:
+            comparison = compare_with_baseline(data, json.load(f))
+
+    if not args.silent:
+        print_terminal_summary(data, comparison)
+
+    if comparison is not None and (
+        not comparison["usable"] or comparison["new"] or comparison["worse"]
+    ):
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="crap",
+        description="CRAP scores for Swift (llvm-cov) or Python (coverage.py) code, gated against a baseline.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-C", "--directory", help="start here instead of the current directory")
+    common.add_argument("--config", help=f"settings file (default: nearest {CONFIG_NAME})")
+    common.add_argument("--name", help="project name in the report title")
+    common.add_argument("--source-root", action="append",
+                        help="score only files under this directory (repeatable)")
+    common.add_argument("--export-json", help="llvm-cov export or coverage.py JSON report")
+    common.add_argument("--coverage-command", help="shell command that creates the export JSON")
+    common.add_argument("--recompute", action="store_true", help="run the coverage command first")
+    common.add_argument("--threshold", help=f"fail above this CRAP score (default {DEFAULT_THRESHOLD:g})")
+    common.add_argument("--baseline", help="baseline JSON")
+    common.add_argument("--report-dir", help="where report.json and report.html go")
+    common.add_argument("--include-implicit", action="store_true",
+                        help="Swift: score implicit closures on their own")
+    common.add_argument("--silent", action="store_true", help="no terminal summary")
+
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    sub.add_parser("check", parents=[common],
+                   help="score and fail on failing functions that are new or worse than the baseline")
+    sub.add_parser("baseline", parents=[common], help="accept the current scores as the baseline")
+    sub.add_parser("report", parents=[common], help="score and write the report without gating")
+    init = sub.add_parser("init", help=f"write a commented {CONFIG_NAME} here")
+    init.add_argument("-C", "--directory", help="write it in this directory")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return run(args)
+    except (UsageError, FileNotFoundError) as e:
+        print(f"crap: error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

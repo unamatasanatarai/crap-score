@@ -1,0 +1,25 @@
+# CRAP score settings for `crap` (https://testing.googleblog.com/2011/02/this-code-is-crap.html).
+# Paths are relative to this file. This project is Python, so export_json is a coverage.py JSON report.
+# Everything crap reads and writes goes in .crap/; only .crap/baseline.json belongs in git
+# (crap writes a .crap/.gitignore that says so).
+
+name = "crap-score"
+
+# Only functions in files under these directories are scored.
+source_roots = ["src/crap_score"]
+
+# coverage.py JSON report (`coverage json`); its format is detected.
+export_json = ".crap/coverage.json"
+
+# Runs the tests under coverage.py and writes export_json; run when it is missing or with --recompute.
+coverage_command = "make coverage"
+
+# A function fails when its CRAP score is above this. 30 is the common limit.
+threshold = 4
+
+# Baseline that `crap check` compares against (`crap baseline` writes it, plus an .html next to it).
+# Commit this file.
+baseline = ".crap/baseline.json"
+
+# Where `crap check` and `crap report` write report.json and report.html.
+report_dir = ".crap"
