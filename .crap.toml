@@ -14,7 +14,7 @@ export_json = ".crap/coverage.json"
 # Runs the tests under coverage.py and writes export_json; run when it is missing or with --recompute.
 coverage_command = "make coverage"
 
-# A function fails when its CRAP score is above this. 30 is the common limit.
+# A function fails when its CRAP score is above this. The default is 6.
 threshold = 4
 
 # Baseline that `crap check` compares against (`crap baseline` writes it, plus an .html next to it).

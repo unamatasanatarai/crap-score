@@ -159,5 +159,15 @@ class ExtractionTests(unittest.TestCase):
         self.assertFalse(py.is_coverage_py_report([]))
 
 
+class BranchDataTests(unittest.TestCase):
+    def test_meta_flag_decides(self):
+        self.assertTrue(py.has_branch_data({"meta": {"branch_coverage": True}, "files": {}}))
+        self.assertFalse(py.has_branch_data({"meta": {"branch_coverage": False}, "files": {"a.py": {}}}))
+
+    def test_without_the_flag_branch_lists_decide(self):
+        self.assertTrue(py.has_branch_data({"files": {"a.py": {"missing_branches": []}}}))
+        self.assertFalse(py.has_branch_data({"meta": {}, "files": {"a.py": {"executed_lines": [1]}}}))
+
+
 if __name__ == "__main__":
     unittest.main()

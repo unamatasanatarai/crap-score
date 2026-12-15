@@ -4,7 +4,7 @@
   crap check      score, write the report, exit 1 when a failing function is new or worse than the baseline
   crap baseline   accept the current scores as the new baseline
   crap report     score and write the report, never fail
-  crap init       write a commented .crap.toml in the current directory
+  crap init       write a commented .crap.toml for the Swift or Python project in the current directory
 
 Settings come from the nearest .crap.toml (searched upward from the current directory, or -C DIR);
 command-line options override it. Paths in the file are relative to the directory that holds it.
@@ -22,7 +22,7 @@ import tomllib
 
 from . import __version__, python_source
 from .analyzer import (
-    DEFAULT_THRESHOLD,
+    SWIFT_DEFAULT_THRESHOLD,
     compare_with_baseline,
     extract_function_data,
     generate_html_report,
@@ -37,7 +37,7 @@ DEFAULTS = {
     "source_roots": [],
     "export_json": ".crap/coverage.json",
     "coverage_command": "",
-    "threshold": DEFAULT_THRESHOLD,
+    "threshold": None,  # unset: SWIFT_DEFAULT_THRESHOLD or PYTHON_DEFAULT_THRESHOLD, by export format
     "baseline": ".crap/baseline.json",
     "report_dir": ".crap",
     "include_implicit": False,
@@ -45,7 +45,7 @@ DEFAULTS = {
 
 INIT_TEMPLATE = """\
 # CRAP score settings for `crap` (https://testing.googleblog.com/2011/02/this-code-is-crap.html).
-# Paths are relative to this file.
+# Paths are relative to this file.{detected}
 
 # Everything crap reads and writes goes in .crap/; only .crap/baseline.json belongs in git
 # (crap writes a .crap/.gitignore that says so).
@@ -54,7 +54,7 @@ INIT_TEMPLATE = """\
 # name = "MyApp"
 
 # Only functions in files under these directories are scored; empty = every file in the project.
-source_roots = ["Sources"]
+source_roots = {source_roots}
 
 # Coverage data; the format is detected:
 #   Swift:  llvm-cov export (`xcrun llvm-cov export -format=text ... > .crap/coverage.json`)
@@ -62,10 +62,12 @@ source_roots = ["Sources"]
 export_json = ".crap/coverage.json"
 
 # Shell command that (re)creates export_json, run in this directory when it is missing or with --recompute.
-# coverage_command = "./scripts/coverage.sh"
+{coverage_command}
 
-# A function fails when its CRAP score is above this. 30 is the common limit.
-threshold = 30
+# A function fails when its CRAP score is above this. Unset, it is 8 for Swift and 6 for Python
+# (Swift counts more decision points: guard, ??, each clause of `if let a, let b`).
+# The original article used 30.
+{threshold}
 
 # Baseline that `crap check` compares against (`crap baseline` writes it, plus an .html next to it).
 # Commit this file.
@@ -73,10 +75,22 @@ baseline = ".crap/baseline.json"
 
 # Where `crap check` and `crap report` write report.json and report.html.
 report_dir = ".crap"
+{swift_only}"""
 
+SWIFT_ONLY_TEMPLATE = """
 # Swift only: also score compiler-generated implicit closures (&&, ||, ??, autoclosures) on their own.
 include_implicit = false
 """
+
+SWIFTPM_COVERAGE = (
+    'swift test --enable-code-coverage; mkdir -p .crap && cp "$(swift test --show-codecov-path)" '
+    ".crap/coverage.json"
+)
+PYTHON_COVERAGE = (
+    "mkdir -p .crap; coverage run --data-file=.crap/.coverage --branch -m {runner}; "
+    "coverage json --data-file=.crap/.coverage -o .crap/coverage.json"
+)
+_NOT_PACKAGES = {"tests", "test", "docs", "doc", "examples", "scripts", "build", "dist", "venv"}
 
 
 class UsageError(Exception):
@@ -139,7 +153,8 @@ def resolve_settings(settings: dict, project_dir: str, config_path) -> dict:
     """Normalizes types and makes the paths absolute (relative to `project_dir`)."""
     if isinstance(settings["source_roots"], str):
         settings["source_roots"] = [settings["source_roots"]]
-    settings["threshold"] = parse_threshold(settings["threshold"])
+    if settings["threshold"] is not None:
+        settings["threshold"] = parse_threshold(settings["threshold"])
     settings["project_dir"] = project_dir
     settings["config_path"] = config_path
     for key in ("export_json", "baseline", "report_dir"):
@@ -175,10 +190,11 @@ def score(settings: dict) -> dict:
     except (OSError, ValueError) as e:
         raise UsageError(f"cannot read coverage export {path}: {e}") from e
     if python_source.is_coverage_py_report(cov_data):
+        warn_without_branches(path, cov_data)
         return python_source.extract_function_data(
             path,
             project_dir=settings["project_dir"],
-            threshold=settings["threshold"],
+            threshold=threshold_for(settings, python_source.PYTHON_DEFAULT_THRESHOLD),
             source_roots=settings["source_roots"],
             project_name=settings["name"],
             report=cov_data,
@@ -187,11 +203,23 @@ def score(settings: dict) -> dict:
         export_json_path=path,
         project_dir=settings["project_dir"],
         include_implicit=settings["include_implicit"],
-        threshold=settings["threshold"],
+        threshold=threshold_for(settings, SWIFT_DEFAULT_THRESHOLD),
         source_roots=settings["source_roots"],
         project_name=settings["name"],
         cov_data=cov_data,
     )
+
+
+def threshold_for(settings: dict, language_default: float) -> float:
+    """The configured threshold, or the language's default when none is set."""
+    return language_default if settings["threshold"] is None else settings["threshold"]
+
+
+def warn_without_branches(path: str, report: dict) -> None:
+    if python_source.has_branch_data(report):
+        return
+    print(f"crap: warning: {path} has no branch coverage, so untaken branches don't count and CRAP "
+          "scores read low; run coverage with --branch", file=sys.stderr)
 
 
 def coverage_command(settings: dict, recompute: bool) -> str:
@@ -263,13 +291,99 @@ def run(args) -> int:
 
 
 def write_config_template(directory) -> int:
-    target = os.path.join(os.path.abspath(directory or os.getcwd()), CONFIG_NAME)
+    directory = os.path.abspath(directory or os.getcwd())
+    target = os.path.join(directory, CONFIG_NAME)
     if os.path.exists(target):
         raise UsageError(f"{target} already exists")
+    project = detect_project(directory)
     with open(target, "w", encoding="utf-8") as f:
-        f.write(INIT_TEMPLATE)
+        f.write(render_config_template(project))
     print(f"Wrote {target}")
+    print(f"Detected: {project['kind']}" if project["language"] else
+          "No Package.swift, .xcodeproj or pyproject.toml found; set source_roots and coverage_command.")
     return 0
+
+
+def detect_project(directory: str) -> dict:
+    """What `init` can tell from the files in `directory`: language, kind, source roots, coverage command."""
+    entries = sorted(os.listdir(directory))
+    return _swift_project(directory, entries) or _python_project(directory, entries) or _project(None, "", [], "")
+
+
+def _project(language, kind, source_roots, coverage) -> dict:
+    return {"language": language, "kind": kind, "source_roots": source_roots, "coverage_command": coverage}
+
+
+def _swift_project(directory: str, entries: list):
+    if "Package.swift" not in entries:
+        return _xcode_project(directory, entries)
+    return _project("swift", "Swift package (SwiftPM)", _existing_dirs(directory, ["Sources"]), SWIFTPM_COVERAGE)
+
+
+def _xcode_project(directory: str, entries: list):
+    """An Xcode project's sources usually sit in a folder named after it. Its coverage command needs a
+    scheme and a derived-data path, so it is left to the user."""
+    xcode = [e for e in entries if e.endswith((".xcodeproj", ".xcworkspace"))]
+    if not xcode:
+        return None
+    app = os.path.splitext(xcode[0])[0]
+    return _project("swift", f"Xcode project ({xcode[0]})", _existing_dirs(directory, [app]), "")
+
+
+def _python_project(directory: str, entries: list):
+    if not {"pyproject.toml", "setup.py", "setup.cfg"} & set(entries):
+        return None
+    command = PYTHON_COVERAGE.format(runner=_python_runner(directory, entries))
+    return _project("python", "Python project", _python_roots(directory, entries), command)
+
+
+def _existing_dirs(directory: str, names: list) -> list:
+    return [n for n in names if os.path.isdir(os.path.join(directory, n))]
+
+
+def _python_roots(directory: str, entries: list) -> list:
+    """src/ when there is one, else the top-level packages that are not tests or docs."""
+    return _existing_dirs(directory, ["src"]) or [e for e in entries if _is_package(directory, e)]
+
+
+def _is_package(directory: str, name: str) -> bool:
+    return name.lower() not in _NOT_PACKAGES and os.path.isfile(os.path.join(directory, name, "__init__.py"))
+
+
+def _python_runner(directory: str, entries: list) -> str:
+    """pytest when the project shows signs of it, else unittest."""
+    if {"pytest.ini", "conftest.py"} & set(entries) or _mentions(directory, entries, "pytest"):
+        return "pytest"
+    return "unittest discover -s tests" if "tests" in entries else "unittest discover"
+
+
+def _mentions(directory: str, entries: list, word: str) -> bool:
+    files = sorted(set(entries) & {"pyproject.toml", "setup.cfg", "tox.ini", "requirements-dev.txt"})
+    return any(word in _read_text(os.path.join(directory, name)) for name in files)
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+_INIT_THRESHOLDS = {"swift": int(SWIFT_DEFAULT_THRESHOLD), "python": int(python_source.PYTHON_DEFAULT_THRESHOLD)}
+
+
+def render_config_template(project: dict) -> str:
+    language = project["language"]
+    return INIT_TEMPLATE.format(
+        detected=f"\n# Written by `crap init` for a {project['kind']}." if language else "",
+        source_roots=json.dumps(project["source_roots"]),  # a JSON string array is a valid TOML array
+        coverage_command=_setting_line("coverage_command", project["coverage_command"], '"./scripts/coverage.sh"'),
+        threshold=_setting_line("threshold", _INIT_THRESHOLDS.get(language), "6"),
+        swift_only="" if language == "python" else SWIFT_ONLY_TEMPLATE,
+    )
+
+
+def _setting_line(key: str, value, example: str) -> str:
+    """`key = value` in TOML (JSON strings and numbers are valid TOML), or a commented-out example."""
+    return f"{key} = {json.dumps(value)}" if value else f"# {key} = {example}"
 
 
 def write_baseline(data: dict, settings: dict, silent: bool) -> int:
@@ -319,7 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--export-json", help="llvm-cov export or coverage.py JSON report")
     common.add_argument("--coverage-command", help="shell command that creates the export JSON")
     common.add_argument("--recompute", action="store_true", help="run the coverage command first")
-    common.add_argument("--threshold", help=f"fail above this CRAP score (default {DEFAULT_THRESHOLD:g})")
+    common.add_argument("--threshold", help="fail above this CRAP score (default 8 for Swift, 6 for Python)")
     common.add_argument("--baseline", help="baseline JSON")
     common.add_argument("--report-dir", help="where report.json and report.html go")
     common.add_argument("--include-implicit", action="store_true",

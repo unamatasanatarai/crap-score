@@ -11,7 +11,10 @@ Every function, method, accessor and explicit closure is scored on its own. The 
 comes from the llvm-cov record itself (line and column), and the ranges of the closures and local
 functions nested inside it are cut out, so complexity and coverage always describe the same code.
 
-Pass: CRAP <= threshold. The common industry limit is 30 (DEFAULT_THRESHOLD).
+Pass: CRAP <= threshold. SWIFT_DEFAULT_THRESHOLD is 8 (Python's is 6, see `python_source`): Swift counts
+more decision points for the same logic (`guard`, `??`, each clause of `if let a, let b`) and llvm-cov
+regions such as `fatalError` or `default:` are rarely all covered. (The original article's limit, 30,
+lets untested complexity-5 code through.)
 Gate: compared against a baseline, the run fails (exit 1) when a function is over the threshold and
 is new, or scores worse than it did in the baseline.
 Reference: https://testing.googleblog.com/2011/02/this-code-is-crap.html
@@ -27,7 +30,7 @@ import os
 import re
 import subprocess
 
-DEFAULT_THRESHOLD = 30.0
+SWIFT_DEFAULT_THRESHOLD = 8.0
 
 # Private Swift symbols demangle with a "path/to/File.swift:" prefix.
 _FILE_PREFIX = re.compile(r"^[^\s:]+\.swift:")
@@ -621,7 +624,7 @@ def extract_function_data(
     export_json_path: str,
     project_dir: str,
     include_implicit: bool = False,
-    threshold: float = DEFAULT_THRESHOLD,
+    threshold: float = SWIFT_DEFAULT_THRESHOLD,
     source_roots: tuple = (),
     project_name: str = "",
     cov_data: dict = None,
@@ -1230,7 +1233,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <div>
       <h3>Threshold</h3>
-      <p>Pass when CRAP ≤ %%T%%; fail when CRAP > %%T%%. The common industry limit is 30; this project uses %%T%%.</p>
+      <p>Pass when CRAP ≤ %%T%%; fail when CRAP > %%T%%. The default is 8 for Swift and 6 for Python (the original article used 30); this project uses %%T%%.</p>
     </div>
     <div>
       <h3>Inputs</h3>

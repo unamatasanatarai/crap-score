@@ -16,8 +16,16 @@ import sys
 
 from .analyzer import build_report, calculate_crap, in_source_roots, normalize_roots
 
+# A fully tested function may have complexity up to 6, an untested one up to 2.
+PYTHON_DEFAULT_THRESHOLD = 6.0
+
 PYTHON_INPUTS = (
     "Statement and branch coverage from <code>coverage json</code> (coverage.py); cyclomatic "
+    "complexity from each function's <code>ast</code>, nested functions scored separately."
+)
+PYTHON_INPUTS_NO_BRANCHES = (
+    "Statement coverage only from <code>coverage json</code> (coverage.py): the run had no "
+    "<code>--branch</code>, so untaken branches are not counted and coverage reads high. Cyclomatic "
     "complexity from each function's <code>ast</code>, nested functions scored separately."
 )
 
@@ -27,6 +35,18 @@ _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 def is_coverage_py_report(data) -> bool:
     """coverage.py JSON has top-level "files" (and "meta"); llvm-cov export has "data"."""
     return isinstance(data, dict) and isinstance(data.get("files"), dict) and "data" not in data
+
+
+def has_branch_data(report) -> bool:
+    """Whether coverage.py ran with --branch: meta says so, or (older reports) a file lists branches."""
+    meta = report.get("meta") or {}
+    if "branch_coverage" in meta:
+        return bool(meta["branch_coverage"])
+    return any(map(_lists_branches, report["files"].values()))
+
+
+def _lists_branches(file_cov) -> bool:
+    return "executed_branches" in file_cov or "missing_branches" in file_cov
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -202,7 +222,7 @@ def _score_file(path, rel_path, file_cov, threshold):
 def extract_function_data(
     report_json_path: str,
     project_dir: str,
-    threshold: float,
+    threshold: float = PYTHON_DEFAULT_THRESHOLD,
     source_roots: tuple = (),
     project_name: str = "",
     report: dict = None,
@@ -218,7 +238,8 @@ def extract_function_data(
         for path, file_cov in _measured_files(report, root, roots)
         for record in _score_file(path, path[len(root):], file_cov, threshold)
     ]
-    return build_report(records, root, roots, threshold, project_name, 0, PYTHON_INPUTS)
+    inputs = PYTHON_INPUTS if has_branch_data(report) else PYTHON_INPUTS_NO_BRANCHES
+    return build_report(records, root, roots, threshold, project_name, 0, inputs)
 
 
 def _load_report(path, report):

@@ -42,7 +42,11 @@ CRAP(m) = complexity(m)² × (1 − coverage(m))³ + complexity(m)
 
 A fully tested function scores exactly its complexity. As coverage drops, the score of a branchy
 function grows quadratically, so the functions that are most likely to break are the ones that rise to the top.
-Above **30**, the common limit, a function is too complex for the tests that cover it.
+Above the threshold, a function is too complex for the tests that cover it. The default is **6 for
+Python**: a fully tested function may have complexity up to 6, an untested one up to 2. It is **8 for
+Swift**, which counts more decision points for the same logic (`guard`, `??`, each clause of
+`if let a, let b`) and whose llvm-cov regions (`fatalError`, `default:`) are rarely all covered. The
+original article used 30, which lets an untested function of complexity 5 pass.
 ([This Code is CRAP](https://testing.googleblog.com/2011/02/this-code-is-crap.html))
 
 ## What you get
@@ -105,11 +109,17 @@ updates it. Without uv, use `pipx install --editable .`. Remove it with `make un
 
 ```sh
 cd MyProject
-crap init            # write a commented .crap.toml; then set source_roots and coverage_command
+crap init            # detect the project and write a commented .crap.toml; check source_roots
 crap baseline        # accept today's scores into .crap/baseline.json, and commit that file
 crap check           # score, write .crap/report.html, exit 1 on new or worse failures
 crap report          # the same, but never fails
 ```
+
+`crap init` looks at the directory. With `Package.swift`, it sets `source_roots = ["Sources"]` and a
+`swift test` coverage command. With an `.xcodeproj` or `.xcworkspace`, it sets the folder named after the
+project and leaves the coverage command to you, because it needs a scheme. With `pyproject.toml`,
+`setup.py` or `setup.cfg`, it sets `src/` (or the top-level packages) and a `coverage run --branch`
+command for pytest or unittest.
 
 | Exit | Meaning |
 |:----:|---------|
@@ -130,7 +140,7 @@ name = "MyApp"                              # report title; default: the directo
 source_roots = ["Sources/MyApp"]            # score only these; default: every file in the project
 export_json = ".crap/coverage.json"         # llvm-cov export or coverage.py JSON
 coverage_command = "./scripts/coverage.sh"  # runs when export_json is missing, or with --recompute
-threshold = 30                              # a function fails above this
+threshold = 8                               # fail above this; default: 8 for Swift, 6 for Python
 baseline = ".crap/baseline.json"            # commit this
 report_dir = ".crap"                        # report.json + report.html
 include_implicit = false                    # Swift: score &&, ||, ?? and autoclosures separately
@@ -163,7 +173,9 @@ xcrun llvm-cov export build/Tests -instr-profile build/tests.profdata -format=te
 <details>
 <summary><b>Python: producing the coverage export</b></summary>
 
-Run the tests with branch coverage, from the directory that holds `.crap.toml`:
+Run the tests with branch coverage, from the directory that holds `.crap.toml`. Without `--branch`,
+untaken branches don't count, coverage reads high and scores read low; `crap` warns when the report has
+no branch data. `crap init` writes a command like this one for a Python project:
 
 ```toml
 source_roots = ["src/mypkg"]
@@ -251,8 +263,8 @@ it. Don't change the threshold or regenerate the baseline in CI.
 
 ```text
 `crap check` reports <function> in <file> with CRAP <score> (complexity <n>, coverage <p>%).
-Bring it to 30 or below. Prefer adding tests for the uncovered branches first. Only split the function
-if complexity alone keeps it above 30. Re-run `crap check --recompute` to confirm, and don't edit
+Bring it to the threshold in .crap.toml or below. Prefer adding tests for the uncovered branches first. Only split the function
+if complexity alone keeps it above the threshold. Re-run `crap check --recompute` to confirm, and don't edit
 .crap/baseline.json by hand.
 ```
 

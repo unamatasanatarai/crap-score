@@ -191,6 +191,91 @@ class CliTests(unittest.TestCase):
         self.assertTrue(set(loaded) <= set(cli.DEFAULTS))
         self.assertEqual(self.crap("init", "-C", self.root)[0], 2)
 
+    def init_in(self, *files, dirs=()):
+        """Runs `crap init` in a fresh directory holding `files` (name or (name, text)) and `dirs`;
+        returns the loaded .crap.toml, its text and the output."""
+        d = tempfile.mkdtemp(dir=self.root)
+        for sub in dirs:
+            os.makedirs(os.path.join(d, sub))
+        for entry in files:
+            name, text = entry if isinstance(entry, tuple) else (entry, "")
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        code, out, _ = self.crap("init", "-C", d)
+        self.assertEqual(code, 0)
+        with open(os.path.join(d, ".crap.toml"), "rb") as f:
+            loaded = cli.tomllib.load(f)
+        with open(os.path.join(d, ".crap.toml")) as f:
+            return loaded, f.read(), out
+
+    def test_init_detects_a_swift_package(self):
+        cfg, _, out = self.init_in("Package.swift", dirs=["Sources/App"])
+        self.assertEqual(cfg["source_roots"], ["Sources"])
+        self.assertEqual(cfg["threshold"], 8)
+        self.assertIn("swift test --enable-code-coverage", cfg["coverage_command"])
+        self.assertIn("--show-codecov-path", cfg["coverage_command"])
+        self.assertFalse(cfg["include_implicit"])
+        self.assertIn("Swift package", out)
+
+    def test_init_detects_an_xcode_project(self):
+        cfg, text, _ = self.init_in(dirs=["MyApp.xcodeproj", "MyApp", "MyAppTests"])
+        self.assertEqual(cfg["source_roots"], ["MyApp"])
+        self.assertEqual(cfg["threshold"], 8)
+        self.assertNotIn("coverage_command", cfg)  # needs a scheme; left for the user
+        self.assertIn("MyApp.xcodeproj", text)
+
+    def test_init_detects_a_python_src_layout_with_pytest(self):
+        cfg, text, _ = self.init_in(("pyproject.toml", '[tool.pytest.ini_options]\n'), dirs=["src/pkg"])
+        self.assertEqual(cfg["source_roots"], ["src"])
+        self.assertEqual(cfg["threshold"], 6)
+        self.assertIn("--branch -m pytest", cfg["coverage_command"])
+        self.assertIn("coverage json --data-file=.crap/.coverage -o .crap/coverage.json", cfg["coverage_command"])
+        self.assertNotIn("include_implicit", text)
+
+    def test_init_detects_flat_python_packages_with_unittest(self):
+        cfg, _, _ = self.init_in("setup.py", "pkg/__init__.py", "tests/__init__.py", dirs=["pkg", "tests"])
+        self.assertEqual(cfg["source_roots"], ["pkg"])
+        self.assertIn("--branch -m unittest discover -s tests", cfg["coverage_command"])
+
+    def test_init_without_a_known_project_writes_the_generic_template(self):
+        cfg, text, out = self.init_in("README.md")
+        self.assertEqual(cfg["source_roots"], [])
+        self.assertNotIn("threshold", cfg)
+        self.assertNotIn("coverage_command", cfg)
+        self.assertIn("include_implicit", text)
+        self.assertIn("set source_roots and coverage_command", out)
+
+    def test_threshold_defaults_to_8_for_swift(self):
+        self.assertEqual(self.crap("report", "-C", self.root, "--silent")[0], 0)
+        self.assertEqual(json.loads(self.read(".crap", "report.json"))["threshold"], 8.0)
+
+    def write_python_report(self, **meta):
+        os.makedirs(os.path.join(self.root, "src"), exist_ok=True)
+        with open(os.path.join(self.root, "src", "m.py"), "w") as f:
+            f.write("def f(a):\n    if a:\n        return 1\n    return 2\n")
+        file_cov = {"executed_lines": [1, 2, 3], "missing_lines": [4]}
+        if meta.get("branch_coverage"):
+            file_cov.update(executed_branches=[[2, 3]], missing_branches=[[2, 4]])
+        with open(os.path.join(self.root, "cov.json"), "w") as f:
+            json.dump({"meta": {"format": 3, **meta}, "files": {"src/m.py": file_cov}}, f)
+        self.write_config('source_roots = ["src"]\nexport_json = "cov.json"\n')
+
+    def test_python_threshold_defaults_to_6_and_warns_without_branches(self):
+        self.write_python_report(branch_coverage=False)
+        code, _, err = self.crap("report", "-C", self.root, "--silent")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.read(".crap", "report.json"))["threshold"], 6.0)
+        self.assertIn("warning", err)
+        self.assertIn("--branch", err)
+        self.assertIn("Statement coverage only", self.read(".crap", "report.html"))
+
+    def test_python_with_branches_does_not_warn(self):
+        self.write_python_report(branch_coverage=True)
+        code, _, err = self.crap("report", "-C", self.root, "--silent")
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("Statement coverage only", self.read(".crap", "report.html"))
+
     def test_baseline_prints_the_summary_unless_silent(self):
         code, out, _ = self.crap("baseline", "-C", self.root)
         self.assertEqual(code, 0)
