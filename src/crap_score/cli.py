@@ -61,7 +61,8 @@ source_roots = {source_roots}
 #   Python: coverage.py JSON (`coverage run --branch -m pytest; coverage json -o .crap/coverage.json`)
 export_json = ".crap/coverage.json"
 
-# Shell command that (re)creates export_json, run in this directory when it is missing or with --recompute.
+# Shell command that (re)creates export_json, run in this directory when it is missing, older than a
+# .swift or .py file in the project, or with --recompute.
 {coverage_command}
 
 # A function fails when its CRAP score is above this. Unset, it is 8 for Swift and 6 for Python
@@ -100,6 +101,7 @@ PYTHON_COVERAGE = (
     "mkdir -p .crap; coverage run --data-file=.crap/.coverage --branch -m {runner}; "
     "coverage json --data-file=.crap/.coverage -o .crap/coverage.json"
 )
+_NOT_SOURCES = {"build", "dist", "DerivedData", "node_modules", "venv", "__pycache__"}
 _NOT_PACKAGES = {"tests", "test", "docs", "doc", "examples", "scripts", "build", "dist", "venv"}
 
 
@@ -181,7 +183,7 @@ def parse_threshold(value) -> float:
 
 def ensure_coverage(settings: dict, recompute: bool) -> None:
     export = settings["export_json"]
-    if not recompute and os.path.exists(export):
+    if not recompute and coverage_is_current(settings):
         return
     command = coverage_command(settings, recompute)
     print(f"==> Gathering coverage: {command}", flush=True)
@@ -189,6 +191,48 @@ def ensure_coverage(settings: dict, recompute: bool) -> None:
     # A failing test run still leaves usable coverage; only a missing export is fatal.
     if not os.path.exists(export):
         raise UsageError(f"coverage command exited {result.returncode} and left no {export}")
+
+
+def coverage_is_current(settings: dict) -> bool:
+    """True when export_json exists and no source file changed after it was written. A stale export
+    is still used, with a warning, when there is no coverage_command to recreate it."""
+    export = settings["export_json"]
+    if not os.path.exists(export):
+        return False
+    changed = newer_source(settings["project_dir"], os.path.getmtime(export))
+    if changed is None:
+        return True
+    if not settings["coverage_command"]:
+        print(f"crap: warning: {changed} changed after {export} was written; scoring the old coverage",
+              file=sys.stderr)
+        return True
+    print(f"==> {os.path.relpath(changed, settings['project_dir'])} changed since the last coverage run",
+          flush=True)
+    return False
+
+
+def newer_source(project_dir: str, since: float):
+    """The first .swift or .py file in the project modified after `since`, or None."""
+    for path in _source_files(project_dir):
+        if os.path.getmtime(path) > since:
+            return path
+    return None
+
+
+def _source_files(project_dir: str):
+    """.swift and .py files under project_dir, skipping hidden directories (.git, .build, .crap, .venv)
+    and build output."""
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = filter(_is_scanned_dir, dirs)
+        yield from (os.path.join(root, name) for name in filter(_is_source_file, files))
+
+
+def _is_scanned_dir(name: str) -> bool:
+    return not name.startswith(".") and name not in _NOT_SOURCES
+
+
+def _is_source_file(name: str) -> bool:
+    return name.endswith((".swift", ".py"))
 
 
 def score(settings: dict) -> dict:
@@ -335,8 +379,8 @@ def _swift_project(directory: str, entries: list):
 
 def _tests_without_xctest(tests_dir: str) -> bool:
     """True when Tests/ has Swift files and none of them imports XCTest."""
-    files = [os.path.join(d, n) for d, _, names in os.walk(tests_dir) for n in names if n.endswith(".swift")]
-    return bool(files) and not any("import XCTest" in _read_text(f) for f in files)
+    texts = [_read_text(path) for path in _source_files(tests_dir) if path.endswith(".swift")]
+    return bool(texts) and "import XCTest" not in "\n".join(texts)
 
 
 def _xcode_project(directory: str, entries: list):
@@ -451,7 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="score only files under this directory (repeatable)")
     common.add_argument("--export-json", help="llvm-cov export or coverage.py JSON report")
     common.add_argument("--coverage-command", help="shell command that creates the export JSON")
-    common.add_argument("--recompute", action="store_true", help="run the coverage command first")
+    common.add_argument("--recompute", action="store_true",
+                        help="run the coverage command first, even when no source changed")
     common.add_argument("--threshold", help="fail above this CRAP score (default 8 for Swift, 6 for Python)")
     common.add_argument("--baseline", help="baseline JSON")
     common.add_argument("--report-dir", help="where report.json and report.html go")

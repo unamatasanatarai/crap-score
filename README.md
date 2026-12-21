@@ -87,7 +87,8 @@ for failing, passing and untested code. The same data is also written as JSON fo
 ```
 
 `crap` detects the coverage format, so one tool covers both languages. With `coverage_command` set,
-`crap` runs your tests itself whenever the coverage file is missing, or every time you pass `--recompute`.
+`crap` runs your tests itself whenever the coverage file is missing or older than a `.swift` or `.py` file
+in the project (hidden directories and build output are skipped), or every time you pass `--recompute`.
 
 ---
 
@@ -142,7 +143,7 @@ subfolder. Paths are relative to the file, and every setting has a command-line 
 name = "MyApp"                              # report title; default: the directory name
 source_roots = ["Sources/MyApp"]            # score only these; default: every file in the project
 export_json = ".crap/coverage.json"         # llvm-cov export or coverage.py JSON
-coverage_command = "./scripts/coverage.sh"  # runs when export_json is missing, or with --recompute
+coverage_command = "./scripts/coverage.sh"  # runs when export_json is missing or stale, or with --recompute
 threshold = 8                               # fail above this; default: 8 for Swift, 6 for Python
 baseline = ".crap/baseline.json"            # commit this
 report_dir = ".crap"                        # report.json + report.html

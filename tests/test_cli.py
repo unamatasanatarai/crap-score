@@ -139,6 +139,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("left no", err)
 
+    def test_stale_export_reruns_the_coverage_command(self):
+        export = os.path.join(self.root, ".crap", "coverage.json")
+        marker = os.path.join(self.root, "ran")
+        command = f"{sys.executable} -c \"open('{marker}', 'w')\""
+        os.utime(export, (1000, 1000))
+        for path in (self.src, self.other):
+            os.utime(path, (500, 500))
+        code, out, _ = self.crap("report", "-C", self.root, "--silent", "--coverage-command", command)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(marker))  # sources older than the export: reused
+
+        os.utime(self.src, (2000, 2000))
+        code, out, _ = self.crap("report", "-C", self.root, "--silent", "--coverage-command", command)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(marker))
+        self.assertIn("A.swift changed since the last coverage run", out)
+
+    def test_stale_export_without_a_command_warns_and_scores(self):
+        os.utime(os.path.join(self.root, ".crap", "coverage.json"), (1000, 1000))
+        os.utime(self.src, (2000, 2000))
+        code, _, err = self.crap("report", "-C", self.root, "--silent")
+        self.assertEqual(code, 0)
+        self.assertIn("scoring the old coverage", err)
+
+    def test_files_in_hidden_and_build_dirs_do_not_make_the_export_stale(self):
+        os.utime(os.path.join(self.root, ".crap", "coverage.json"), (1000, 1000))
+        for path in (self.src, self.other):
+            os.utime(path, (500, 500))
+        for folder in (".build", "build"):
+            os.makedirs(os.path.join(self.root, folder))
+            with open(os.path.join(self.root, folder, "Gen.swift"), "w") as f:
+                f.write(SWIFT)
+        self.assertIsNone(cli.newer_source(self.root, 1000))
+
     def test_bad_config(self):
         self.write_config("treshold = 6\n")
         code, _, err = self.crap("report", "-C", self.root, "--silent")
