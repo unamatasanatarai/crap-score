@@ -217,6 +217,19 @@ class CliTests(unittest.TestCase):
         self.assertFalse(cfg["include_implicit"])
         self.assertIn("Swift package", out)
 
+    def test_init_detects_a_swift_package_with_xctest_tests(self):
+        cfg, _, _ = self.init_in("Package.swift", ("Tests/T/T.swift", "import XCTest\n"),
+                                 dirs=["Sources/App", "Tests/T"])
+        self.assertIn("swift test --enable-code-coverage", cfg["coverage_command"])
+
+    def test_init_compiles_tests_without_xctest_with_swiftc(self):
+        cfg, _, out = self.init_in("Package.swift", ("Tests/T/TestMain.swift", "@main struct TestMain {}\n"),
+                                   dirs=["Sources/App", "Tests/T"])
+        self.assertNotIn("swift test", cfg["coverage_command"])
+        self.assertIn("-profile-generate -profile-coverage-mapping", cfg["coverage_command"])
+        self.assertIn("llvm-cov export -format=text", cfg["coverage_command"])
+        self.assertIn("tests without XCTest", out)
+
     def test_init_detects_an_xcode_project(self):
         cfg, text, _ = self.init_in(dirs=["MyApp.xcodeproj", "MyApp", "MyAppTests"])
         self.assertEqual(cfg["source_roots"], ["MyApp"])

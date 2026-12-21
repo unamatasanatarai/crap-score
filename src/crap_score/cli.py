@@ -86,6 +86,16 @@ SWIFTPM_COVERAGE = (
     'swift test --enable-code-coverage; mkdir -p .crap && cp "$(swift test --show-codecov-path)" '
     ".crap/coverage.json"
 )
+# For packages whose tests are a plain executable (a @main runner, no XCTest), which `swift test` can't run
+# without Xcode: compile Sources (minus the app's @main) with Tests, run it, and export its coverage.
+SWIFTC_COVERAGE = (
+    "mkdir -p .crap && rm -f .crap/tests.profraw .crap/coverage.json && "
+    "{ find Sources -name '*.swift' -exec grep -L '@main' {} +; find Tests -name '*.swift'; } | tr '\\n' '\\0' | "
+    'xargs -0 swiftc -sdk "$(xcrun --show-sdk-path)" -profile-generate -profile-coverage-mapping -o .crap/tests && '
+    "LLVM_PROFILE_FILE=.crap/tests.profraw .crap/tests; "
+    "xcrun llvm-profdata merge -sparse .crap/tests.profraw -o .crap/tests.profdata && "
+    "xcrun llvm-cov export -format=text -instr-profile .crap/tests.profdata .crap/tests > .crap/coverage.json"
+)
 PYTHON_COVERAGE = (
     "mkdir -p .crap; coverage run --data-file=.crap/.coverage --branch -m {runner}; "
     "coverage json --data-file=.crap/.coverage -o .crap/coverage.json"
@@ -317,7 +327,16 @@ def _project(language, kind, source_roots, coverage) -> dict:
 def _swift_project(directory: str, entries: list):
     if "Package.swift" not in entries:
         return _xcode_project(directory, entries)
-    return _project("swift", "Swift package (SwiftPM)", _existing_dirs(directory, ["Sources"]), SWIFTPM_COVERAGE)
+    roots = _existing_dirs(directory, ["Sources"])
+    if _tests_without_xctest(os.path.join(directory, "Tests")):
+        return _project("swift", "Swift package (SwiftPM, tests without XCTest)", roots, SWIFTC_COVERAGE)
+    return _project("swift", "Swift package (SwiftPM)", roots, SWIFTPM_COVERAGE)
+
+
+def _tests_without_xctest(tests_dir: str) -> bool:
+    """True when Tests/ has Swift files and none of them imports XCTest."""
+    files = [os.path.join(d, n) for d, _, names in os.walk(tests_dir) for n in names if n.endswith(".swift")]
+    return bool(files) and not any("import XCTest" in _read_text(f) for f in files)
 
 
 def _xcode_project(directory: str, entries: list):

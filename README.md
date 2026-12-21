@@ -116,7 +116,10 @@ crap report          # the same, but never fails
 ```
 
 `crap init` looks at the directory. With `Package.swift`, it sets `source_roots = ["Sources"]` and a
-`swift test` coverage command. With an `.xcodeproj` or `.xcworkspace`, it sets the folder named after the
+`swift test` coverage command. If `Tests/` has Swift files and none of them imports XCTest (a `@main`
+test runner), `swift test` can't run them without Xcode, so it uses a command that compiles `Sources/`
+(minus the app's `@main` file) with `Tests/` using swiftc coverage flags, runs the binary, and exports
+the coverage with `llvm-cov`. With an `.xcodeproj` or `.xcworkspace`, it sets the folder named after the
 project and leaves the coverage command to you, because it needs a scheme. With `pyproject.toml`,
 `setup.py` or `setup.cfg`, it sets `src/` (or the top-level packages) and a `coverage run --branch`
 command for pytest or unittest.
